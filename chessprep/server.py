@@ -157,7 +157,11 @@ def parse_pgn(req: PgnReq):
 def analyse(fen: str, depth: int = 16, multipv: int = 3):
     b = _board(fen)
     depth = max(6, min(30, depth))
-    lines = engine_mod.shared().analyse(b, depth=depth, multipv=max(1, min(6, multipv)))
+    multipv = max(1, min(6, multipv))
+    if _search_running():  # osobny lekki silnik z limitem czasu - szukanie ma pierwszeństwo
+        lines = engine_mod.live().analyse(b, depth=depth, multipv=multipv, max_time=engine_mod.LIVE_TIME)
+    else:
+        lines = engine_mod.shared().analyse(b, depth=depth, multipv=multipv)
     return {"engine": engine_mod.shared().name, "lines": [
         {**l.as_dict(), "san": _san_pv(b, l.pv), "es_white": round(l.es(chess.WHITE), 3)} for l in lines]}
 
@@ -454,7 +458,11 @@ def refute(req: RefuteReq):
         raise HTTPException(400, "Zły ruch")
     if not b.is_legal(mv):
         raise HTTPException(400, "Nielegalny ruch")
-    lines = engine_mod.shared().analyse(b, depth=max(8, min(26, req.depth)), multipv=1, moves=[mv])
+    d = max(8, min(26, req.depth))
+    if _search_running():  # nie czekamy na silnik szukania
+        lines = engine_mod.live().analyse(b, depth=d, multipv=1, moves=[mv], max_time=4 * engine_mod.LIVE_TIME)
+    else:
+        lines = engine_mod.shared().analyse(b, depth=d, multipv=1, moves=[mv])
     if not lines:
         raise HTTPException(500, "Silnik nie zwrócił analizy")
     return {"pv": search_mod.refutation(b, lines[0].pv), "cp": lines[0].cp}
@@ -592,6 +600,40 @@ def _chapters(job_id: str, req: ExportReq) -> list[dict]:
 @app.post("/api/search/{job_id}/chapters_pgn", response_class=PlainTextResponse)
 def chapters_pgn(job_id: str, req: ExportReq):
     return "\n\n".join(c["pgn"] for c in _chapters(job_id, req))
+
+
+@app.get("/api/repertoire", response_class=PlainTextResponse)
+def repertoire(color: str = "white"):
+    """Repertuar: wszystkie wyniki z gwiazdką ★ (ze wszystkich wyszukiwań danym kolorem)
+    połączone w jedno drzewo PGN - wspólne ruchy są wspólną gałęzią."""
+    if color not in ("white", "black"):
+        raise HTTPException(400, "Zły kolor")
+    pgns = []
+    for jid, marks in _marks_all().items():
+        stars = {k for k, v in marks.items() if v.get("star")}
+        if not stars:
+            continue
+        try:
+            res = _result(jid)
+        except HTTPException:
+            continue
+        pr = res.get("params", {})
+        if pr.get("color") != color:
+            continue
+        prefix = {"start_fen": pr["pre_fen"], "moves": pr.get("pre_moves") or []} if pr.get("pre_fen") else None
+        for kind, key in (("traps", "traps"), ("hard", "hard_lines"), ("nov", "novelties")):
+            items = res.get(key) or []
+            keys = [f"{kind}:{','.join(it.get('line_uci') or [])}" for it in items]
+            idx = [i for i, k in enumerate(keys) if k in stars]
+            if not idx:
+                continue
+            notes = {i: marks[keys[i]].get("note") for i in idx if marks[keys[i]].get("note")}
+            for ch in study_mod.build_chapters(res, kind, [{"name": "Repertuar", "items": idx}], prefix, notes):
+                pgns.append(ch["pgn"])
+    if not pgns:
+        raise HTTPException(404, "Brak wyników z gwiazdką ★ dla tego koloru")
+    side = "białe" if color == "white" else "czarne"
+    return "\n\n".join(study_mod.merge_pgns(pgns, f"Repertuar ChessPrep ({side})"))
 
 
 @app.get("/api/lichess/token")

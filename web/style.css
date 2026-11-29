@@ -195,6 +195,7 @@ dialog.export-open { min-width: 520px; }
 .small-sample { opacity: .7; }
 .costtxt { color: #f0b37e; }
 .warntxt { color: var(--warn); }
+.goodtxt { color: var(--good); }
 .opp-info { margin-top: 4px; padding: 3px 6px; background: #5b9bd51a; border-radius: 3px; }
 #opp-box { margin: 6px 0; }
 #opp-box > summary { cursor: pointer; color: var(--muted); }

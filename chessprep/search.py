@@ -69,6 +69,19 @@ SHALLOW_DEPTH = 6           # błąd widoczny do tej głębokości = "nie ukryty
 HIDDEN_DEPTHS = (2, 4, 6, 8, 10, 12, 14, 16)
 QUICK_HIDDEN = 10           # w trakcie szukania głębokość ukrycia sprawdzamy do tej głębokości
 QUEUE_REACH_EVERY = 5 * 60  # co tyle sekund dokładne dojście dla pozycji w kolejce (transpozycje)
+VERIFY_COST = 1.8      # ile razy drożej wychodzi każdy dodatkowy półruch głębokości weryfikacji (pomiar: 1,6-2)
+VERIFY_ITEM_ANALYSES = 3  # ile analiz na głębokości weryfikacji kosztuje średnio jeden wynik (szacunek)
+REVERIFY_GOOD, REVERIFY_BAD = 2, 3  # ponowna ocena błędu: tyle najczęstszych dobrych i złych ruchów
+MIN_ALLOW = 3          # najmniejszy przydział poddrzewa (pozycje), zanim zacznie ustępować innym
+MY_LOSS_SCALE = 40.0   # cp: waga naszego ruchu spada e-krotnie przy takiej stracie względem najlepszego
+FAIR_FROM = 100        # od tylu przeanalizowanych pozycji działa rozdział budżetu na rozgałęzienia
+OVERUSE = 1.05         # tyle razy przydziału wolno poddrzewu zużyć, zanim ustąpi innym
+REBALANCE_EVERY = 20   # co tyle rozwinięć kolejka jest budowana od nowa (przydziały się zmieniają)
+TWO_PHASE_MARGIN = 40  # cp zapasu przy płytkim przeglądzie nowinek (ocena może się zmienić z głębokością)
+POP_MIN_GAMES = 20     # tyle partii w naszej pozycji, żeby ocenić, jak często ludzie grają nasz ruch
+MAX_NODES = 300_000    # twardy limit wielkości drzewa (pamięć: ok. 8 KB na węzeł)
+MAX_ERRORS = 5         # tyle błędów z rzędu przy rozwijaniu pozycji (poza silnikiem) kończy szukanie
+REPETITION_PLIES = 8   # powtórzenie pozycji z tylu ostatnich półruchów = remis, gałąź się kończy
 OPP_PRIOR = 3               # waga statystyk przeciwnika: n / (n + OPP_PRIOR)
 CHECKPOINT_EVERY = 15 * 60  # zapis wyników częściowych (s)
 MIN_TIME_LEFT = 5 * 60      # tryb "do godziny": tyle czasu musi zostać, gdy szukanie wychodzi z kolejki
@@ -77,6 +90,10 @@ MIN_TIME_LEFT = 5 * 60      # tryb "do godziny": tyle czasu musi zostać, gdy sz
 def win_chance(cp: float) -> float:
     cp = max(-2000, min(2000, cp))
     return 1 / (1 + math.exp(-WIN_K * cp))
+
+
+class VerifyTimeout(Exception):
+    """Weryfikacja przekroczyła twardy limit czasu (analiza przerwana albo nie zaczęta)."""
 
 
 @dataclass
@@ -95,6 +112,9 @@ class SearchParams:
     depth: int = 16                 # głębokość silnika w trakcie szukania (ważne gałęzie)
     depth_min: int = 0              # głębokość w mało prawdopodobnych gałęziach (0 = jak depth)
     verify_depth: int = 21          # głębokość weryfikacji wyników
+    verify_minutes: int = 0         # limit czasu weryfikacji w trybie liczby pozycji (0 = bez limitu)
+    opp_extra_shallow: bool = True  # rzadsze ruchy przeciwnika (poza opp_max_replies) oceniane płycej
+    novelty_two_phase: bool = True  # nowinki w teorii: najpierw płytko wszystkie, głęboko obiecujące
     use_lichess: bool = True
     lichess_source: str = "players"  # "players" | "masters" | "both"
     use_local_db: bool = True
@@ -112,12 +132,14 @@ class SearchParams:
     min_reach: float = 0.002        # pułapki z mniejszą szansą dojścia idą na koniec ("rzadkie")
     family_quota: int = 4           # tyle wyników z jednej rodziny, zanim pokażemy kolejne z niej
     family_share: float = 0.5       # maks. udział jednej rodziny wariantów w budżecie
+    spread: float = 0.7             # rozdział budżetu na rozgałęzienia: udział ~ p^spread (0 = wyłączony)
     # tryb "do godziny"
     deadline: float = 0.0           # znacznik czasu (s) końca szukania; 0 = liczba pozycji
     # historia partii (ruchy od pre_fen do fen) i przeciwnik
     pre_fen: str = ""
     pre_moves: list = field(default_factory=list)
     opponent: str = ""              # klucz książki przeciwnika (opponent.book_key)
+    resume_of: str = ""             # id szukania, które to kontynuuje (te same ustawienia, pamięć ocen)
 
     @property
     def side(self) -> chess.Color:
@@ -132,7 +154,7 @@ class Node:
                  "ply", "creach", "parents", "edge_p", "ev", "refuted", "reverified", "hidden_depth",
                  "calibrated", "err_raw", "family", "opp_games", "src_games", "maia_p", "games_total",
                  "edge_cp", "err_model", "err_games", "hidden_checked", "hidden_max",
-                 "lichess_skipped", "cal_ver")
+                 "lichess_skipped", "cal_ver", "share", "used", "w", "bpar")
 
     _ids = itertools.count()
 
@@ -188,6 +210,10 @@ class Node:
         self.novelty: dict | None = None      # (węzeł po naszym ruchu) opis nowinki
         self.family = ""
         self.opp_games = 0
+        self.share = 1.0 if parent is None else -1.0  # docelowy udział budżetu poddrzewa (ustawia rodzic)
+        self.used = 0                                  # pozycje przeanalizowane w poddrzewie
+        self.w = 1.0                                   # waga wśród rodzeństwa przy podziale budżetu
+        self.bpar = parent                             # rodzic budżetowy: niezmienny (parent bywa przepinany)
 
     def path(self) -> list["Node"]:
         out, p = [], self
@@ -345,6 +371,14 @@ class Searcher:
         self._alive_ids: set[int] | None = None
         self._order: list[Node] = []           # węzły posortowane po półruchu (do _mark_alive)
         self.cut_count = 0                     # ile pozycji odcięła weryfikacja naszych ruchów
+        self._vcp: dict[int, int] = {}         # oceny pozycji po naszych ruchach z głębokości weryfikacji
+        self.engine_error: str | None = None   # silnik przestał działać - szukanie skończone wcześniej
+        self._verify_t0: float | None = None   # początek weryfikacji
+        self.limits_hit: set[str] = set()      # które limity zakończyły szukanie (telemetria)
+        self.errors: list[str] = []            # błędy przy rozwijaniu pozycji (poza silnikiem)
+        self.timing: Counter = Counter()       # czas (s) w częściach szukania (telemetria)
+        self.counts: Counter = Counter()       # liczniki zdarzeń (telemetria)
+        self._tele0 = self._tele_snapshot()     # stan liczników na starcie (telemetria = różnica)
 
     # ------------------------------------------------------------ pomocnicze
     def _pre_boards(self) -> list[chess.Board]:
@@ -383,12 +417,46 @@ class Searcher:
         if p.deadline:
             total = max(60.0, p.deadline - self.t0)
             reserve = max(600.0, 0.12 * total) if total > 3600 else 0.2 * total  # czas na weryfikację
+            # weryfikacja na większej głębokości jest wykładniczo droższa niż szukanie
+            extra = max(0, p_depth(p) - p.depth - 3)
+            reserve = min(0.4 * total, reserve * VERIFY_COST ** extra)
             if time.time() >= p.deadline - reserve:
                 return True
+        if len(self.nodes) >= MAX_NODES:
+            self.limits_hit.add("nodes")
+            return True
         return p.budget > 0 and self.analysed >= p.budget
 
+    def _verify_end(self) -> float | None:
+        """Chwila, do której musi skończyć się weryfikacja (None = bez limitu)."""
+        if self.p.deadline:
+            return self.p.deadline + 300
+        if self.p.verify_minutes and self._verify_t0:
+            return self._verify_t0 + 60 * self.p.verify_minutes
+        return None
+
     def _verify_time_over(self) -> bool:
-        return self._cancelled() or bool(self.p.deadline and time.time() > self.p.deadline + 300)
+        end = self._verify_end()
+        return self._cancelled() or bool(end and time.time() > end)
+
+    def _vanalyse(self, board: chess.Board, depth: int, multipv: int = 1,
+                  moves: list[chess.Move] | None = None) -> list:
+        """Analiza przy weryfikacji z twardym limitem czasu (deadline + 5 min). Gdy czasu brakuje
+        albo silnik nie zdążył osiągnąć głębokości, rzuca VerifyTimeout i wynik jest odrzucany
+        (nie wolno mieszać płytszych ocen z głębokimi)."""
+        if self._verify_time_over():
+            raise VerifyTimeout()
+        end = self._verify_end()
+        left = None
+        if end:
+            left = end - time.time()
+            if left <= 0:
+                raise VerifyTimeout()
+        cut_before = getattr(self.eng, "truncated", 0)
+        lines = self.eng.analyse(board, depth=depth, multipv=multipv, moves=moves, max_time=left)
+        if left is not None and getattr(self.eng, "truncated", 0) > cut_before:
+            raise VerifyTimeout()  # limit czasu skończył analizę przed żądaną głębokością
+        return lines
 
     def my_cp(self, line: engine_mod.Line) -> int:
         return line.cp_for(self.side)
@@ -435,8 +503,16 @@ class Searcher:
             # Priorytet w trakcie szukania: maksimum po drogach (nigdy zawyżone). Suma liczyłaby
             # kilka razy drogi wymagające różnych kolejności NASZYCH ruchów (zagramy tylko jedną);
             # dokładne dojście liczy compute_reach().
+            prev_reach = ex.reach
             ex.reach = max(ex.reach, reach)
             ex.creach = max(ex.creach, creach)
+            if not ex.expanded and ex.used == 0 and reach > 2 * prev_reach and ex.bpar is not parent:
+                # nowa droga jest dużo bardziej prawdopodobna: budżet tej pozycji rozliczamy w jej
+                # poddrzewie, a nie w rzadkiej gałęzi, która ją pierwsza znalazła
+                ex.bpar, ex.share, ex.w = parent, -1.0, 1.0
+                self.counts["bpar_moved"] += 1
+                ex.prio = self._prio(ex.creach, ex.reach)
+                return ex
             new = self._prio(ex.creach, ex.reach)
             if not ex.expanded and new > ex.prio * 1.01:
                 ex.prio = new
@@ -459,9 +535,120 @@ class Searcher:
         if b.is_game_over():
             node.terminal = b.result()
             return []
-        if b.turn == self.side:
-            return self._expand_mine(node)
-        return self._expand_opponent(node)
+        if self._is_repetition(node):
+            node.terminal = "powtórzenie"
+            node.my_cp = node.best_cp = 0
+            self.counts["repetitions"] += 1
+            return []
+        before = self.analysed
+        out = self._expand_mine(node) if b.turn == self.side else self._expand_opponent(node)
+        self._assign_shares(node, out)
+        spent = self.analysed - before
+        if spent:
+            x = node
+            while x is not None:
+                x.used += spent
+                x = x.bpar
+        return out
+
+    @staticmethod
+    def _is_repetition(node: Node) -> bool:
+        """Ta sama pozycja była już na drodze w ostatnich półruchach (bez bić i ruchów pionami
+        pomiędzy) - np. wieczny szach. Dalej nie ma czego szukać: remis."""
+        if node.board.halfmove_clock < 4:
+            return False
+        epd = node.board.epd()
+        x, k = node.parent, 0
+        while x is not None and k < min(REPETITION_PLIES, node.board.halfmove_clock):
+            if x.board.epd() == epd:
+                return True
+            x, k = x.parent, k + 1
+        return False
+
+    # ---------------------------------------------- rozdział budżetu na rozgałęzienia
+    def _assign_shares(self, node: Node, kids: list[Node]) -> None:
+        """Docelowy udział budżetu dla poddrzew dzieci: na ruchu przeciwnika ~ p^spread (rzadsze
+        ruchy dostają więcej, niż wynikałoby z samego p, ale nadal mniej od częstych), na naszym ruchu
+        po równo (nasze kandydaty z mniejszą wagą dla ruchów spoza top N). Udział dziecka zależy tylko
+        od pierwszego rodzica (transpozycje nie dzielą budżetu drugi raz)."""
+        spread = self.p.spread
+        new = [c for c in kids if c.bpar is node and c.share < 0]
+        if not new:
+            return
+        if spread > 0 and node.board.turn != self.side:
+            edge = {c.id: node.edge_p.get(u, c.prob) for u, c in node.children.items()}
+            for c in new:
+                c.w = max(edge.get(c.id, c.prob), 1e-4) ** spread
+        # na naszym ruchu waga c.w ustawiona przy tworzeniu (_expand_mine): mult · exp(-strata/skala)
+        tot = sum(c.w for c in new) or 1.0
+        for c in new:
+            c.share = node.share * c.w / tot
+
+    def _reshare(self) -> None:
+        """Przydział wyczerpanych poddrzew wraca do rodzeństwa: poddrzewo bez żadnej pozycji do
+        rozwinięcia (koniec głębokości, mat, wymuszona linia) dostaje przydział równy temu, co
+        zużyło, a resztę przydziału rodzica dzielą wagami poddrzewa, które nadal można rozwijać."""
+        n_total = max(self.analysed, 1)
+        # rodzic budżetowy ma zawsze o 1 półruch mniej (klucz transpozycji zawiera półruch)
+        nodes = sorted(self.nodes.values(), key=lambda x: (x.ply, x.id))
+        kids: dict[int, list[Node]] = {}
+        for x in nodes:
+            if x.bpar is not None:
+                kids.setdefault(x.bpar.id, []).append(x)
+        is_open: dict[int, bool] = {}
+        for x in reversed(nodes):
+            is_open[x.id] = ((not x.expanded and x.ply < self.p.max_plies)
+                             or any(is_open[c.id] for c in kids.get(x.id, ())))
+        for x in nodes:
+            ks = kids.get(x.id)
+            if not ks:
+                continue
+            opened = [c for c in ks if is_open[c.id]]
+            frozen = 0.0
+            for c in ks:
+                if not is_open[c.id]:
+                    c.share = c.used / n_total
+                    frozen += c.share
+            tot = sum(c.w for c in opened)
+            if tot > 0:
+                rest = max(0.0, x.share - frozen)
+                for c in opened:
+                    c.share = rest * c.w / tot
+
+    def _overuse(self, node: Node) -> float:
+        """Największe przekroczenie przydziału budżetu przez przodków węzła (1.0 = dokładnie
+        przydział). 0 przy wyłączonym rozdziale albo na początku szukania."""
+        if self.p.spread <= 0 or self.analysed < self._fair_from():
+            return 0.0
+        n = self.analysed
+        worst = 0.0
+        a = node.bpar
+        while a is not None:
+            if a.share >= 0:
+                # przydział co najmniej MIN_ALLOW pozycji: drobne gałęzie dostają kilka pozycji,
+                # zanim zaczną ustępować (bez tego ułamek pozycji = przekroczenie od razu)
+                r = a.used / max(a.share * n, MIN_ALLOW)
+                if r > worst:
+                    worst = r
+            a = a.bpar
+        return worst
+
+    def _fair_from(self) -> int:
+        """Od ilu przeanalizowanych pozycji działa rozdział (przy małym budżecie wcześniej)."""
+        b = self.p.budget
+        return min(FAIR_FROM, max(20, b // 5)) if b > 0 else FAIR_FROM
+
+    def _qkey(self, node: Node) -> tuple[int, float]:
+        """Klucz w kolejce: najpierw pozycje, których przodkowie nie przekroczyli przydziału
+        (wg priorytetu), potem reszta (priorytet osłabiony o kwadrat przekroczenia)."""
+        r = self._overuse(node)
+        p = self.p
+        if p.family_share < 1 and node.family and self.analysed > self._fair_from():
+            # limit rodziny (pierwszy ruch + odpowiedź) jako jeszcze jeden przydział
+            r = max(r, self.fam_count[node.family] / (p.family_share * self.analysed))
+        if r > OVERUSE:
+            return 1, -node.prio / (r * r)
+        return 0, -node.prio
 
     @staticmethod
     def _skip_sources(node: Node) -> tuple[bool, bool]:
@@ -480,7 +667,11 @@ class Searcher:
         total = node.games or 0
         theory = total >= p.theory_min_games
         multipv = max(p.my_candidates, p.novelty_multipv if theory else 0)
-        lines = self.eng.analyse(node.board, depth=self.node_depth(node), multipv=multipv)
+        depth = self.node_depth(node)
+        if p.novelty_two_phase and multipv > p.my_candidates and depth > 12:
+            lines = self._two_phase(node.board, depth, multipv)
+        else:
+            lines = self.eng.analyse(node.board, depth=depth, multipv=multipv)
         self.analysed += 1
         self.fam_count[node.family] += 1
         if not lines:
@@ -515,13 +706,17 @@ class Searcher:
                        "best_move": lines[0].move, "loss": best - cp, "tn": games == 0}
             child = self._add_child(node, mv, 1.0, 1.0, mult, cp, nov)
             if child is not None:
+                if child.bpar is node and child.share < 0:
+                    child.w = mult * math.exp(-(best - cp) / MY_LOSS_SCALE)
                 out.append(child)
         return out
 
     def _expand_opponent(self, node: Node) -> list[Node]:
         p = self.p
         b = node.board
+        t0 = time.time()
         policy, maia, counts, lt, lit, opp_n = self.policy(b, self._history(node), *self._skip_sources(node))
+        self.timing["policy"] += time.time() - t0
         node.policy, node.maia_p, node.move_games = policy, maia, counts
         node.local_games, node.lichess_games, node.opp_games = lt, lit, opp_n
         node.games_total = sum(counts.values())
@@ -544,12 +739,21 @@ class Searcher:
         # Wszystkie kandydaty (ludzkie + najlepsze silnika) oceniamy JEDNYM przeszukaniem
         # MultiPV z ograniczeniem do tych ruchów - wtedy oceny są ze sobą porównywalne.
         cands = list(dict.fromkeys(chosen + [l.move for l in lines]))
-        if len(cands) > 1:
-            full = self.eng.analyse(b, depth=depth, multipv=len(cands),
-                                    moves=[chess.Move.from_uci(u) for u in cands])
+        # Na pełnej głębokości: ruchy, które mogą wejść do drzewa (najczęstsze + najlepszy silnika).
+        # Rzadsze ruchy liczą się tylko do odsetka błędów - wystarczy im ocena z płytszego
+        # przeszukania, przesunięta o różnicę ocen najlepszego ruchu między głębokościami.
+        main = list(dict.fromkeys(chosen[:p.opp_max_replies] + [lines[0].move]))
+        extra = [u for u in cands if u not in main] if p.opp_extra_shallow else []
+        if not p.opp_extra_shallow:
+            main = cands
+        if len(main) > 1 or extra:
+            full = self.eng.analyse(b, depth=depth, multipv=len(main),
+                                    moves=[chess.Move.from_uci(u) for u in main])
             if full:
                 evals = {l.move: self.my_cp(l) for l in full}
                 pvs.update({l.move: l.pv for l in full})
+                if extra:
+                    self._shallow_extras(b, depth, lines[0].move, extra, evals, pvs)
         self._score_opponent(node, evals, pvs)
 
         # dane do kalibracji modelu: pozycje z partiami (ta sama definicja błędu co przy stosowaniu)
@@ -577,6 +781,40 @@ class Searcher:
                 out.append(child)
             replies += 1
         return out
+
+    def _two_phase(self, b: chess.Board, depth: int, multipv: int) -> list:
+        """Szerokie MultiPV (nowinki w teorii) dwufazowo: najpierw wszystkie kandydaty płytko,
+        potem na pełnej głębokości tylko te, które mają szansę zmieścić się w progach. Każda
+        dodatkowa linia MultiPV zabiera moc pozostałym, więc tak jest kilka razy taniej."""
+        p = self.p
+        quick = self.eng.analyse(b, depth=max(10, depth - 6), multipv=multipv)
+        if len(quick) <= p.my_candidates:
+            return self.eng.analyse(b, depth=depth, multipv=multipv)
+        best = self.my_cp(quick[0])
+        margin = TWO_PHASE_MARGIN
+        keep = [l.move for i, l in enumerate(quick)
+                if i < p.my_candidates or (self.my_cp(l) >= p.min_eval - margin
+                                           and best - self.my_cp(l) <= max(p.max_drop, p.novelty_max_loss) + margin)]
+        self.counts["two_phase_dropped"] += len(quick) - len(keep)
+        return self.eng.analyse(b, depth=depth, multipv=len(keep),
+                                moves=[chess.Move.from_uci(u) for u in keep])
+
+    def _shallow_extras(self, b: chess.Board, depth: int, best: str, extra: list[str],
+                        evals: dict[str, int], pvs: dict[str, list[str]]) -> None:
+        """Rzadsze ruchy przeciwnika: jedna płytsza analiza MultiPV (te ruchy + najlepszy), oceny
+        przesunięte tak, żeby najlepszy ruch miał ocenę z pełnej głębokości (porównywalne straty)."""
+        d = max(10, depth - 4)
+        sh = self.eng.analyse(b, depth=d, multipv=len(extra) + 1,
+                              moves=[chess.Move.from_uci(u) for u in extra + [best]])
+        ev = {l.move: self.my_cp(l) for l in sh}
+        if best not in ev or best not in evals:
+            return
+        shift = evals[best] - ev[best]
+        for l in sh:
+            if l.move != best:
+                evals[l.move] = ev[l.move] + shift
+                pvs.setdefault(l.move, l.pv)
+        self.counts["shallow_extras"] += len(extra)
 
     def _score_opponent(self, node: Node, evals: dict[str, int], pvs: dict[str, list[str]],
                         shallow: bool = True) -> None:
@@ -914,6 +1152,23 @@ class Searcher:
                     "best": num + b.san(chess.Move.from_uci(best_u))}
         return None
 
+    def pop_reach(self, n: Node) -> float | None:
+        """Jak często przeciwnik z tej populacji w ogóle widzi tę pozycję na szachownicy: na naszych
+        ruchach liczy się, jak często grają je ludzie (partie), a nie nasz wybór. Duża różnica
+        względem dojścia = asymetria przygotowania (my wybieramy tę linię, on spotyka ją rzadko).
+        None, gdy w którejś naszej pozycji jest za mało partii, żeby to ocenić."""
+        r = 1.0
+        for x in n.path()[1:]:
+            par, u = x.parent, x.move.uci()
+            if par.board.turn == self.side:
+                tot = sum(par.move_games.values())
+                if tot < POP_MIN_GAMES:
+                    return None
+                r *= par.move_games.get(u, 0) / tot
+            else:
+                r *= par.edge_p.get(u, x.prob)
+        return round(r, 6)
+
     def confidence(self, n: Node) -> str:
         """Skąd wiemy, że ludzie tu się mylą: "games" - z partii, "hidden" - model, błąd ukryty,
         "shallow" - model, a silnik widzi błąd od razu (silni gracze rzadko go popełniają),
@@ -932,32 +1187,84 @@ class Searcher:
         self.nodes[root.id] = root
         self.tt[(root.board.epd(), 0)] = root
         tie = itertools.count()
-        heap: list = [(-1.0, 0, next(tie), root)]
+        heap: list = [(0, -1.0, 0, next(tie), root)]
         demotes = 0
+        expansions = 0
+        errors_in_row = 0
         last_refresh = time.time()
-        while heap and not self._stop_expanding():
-            if time.time() - last_refresh > QUEUE_REACH_EVERY:
-                last_refresh = time.time()
-                for n in self._refresh_queue():
-                    heapq.heappush(heap, (-n.prio, n.ply, next(tie), n))
-            negp, _, _, node = heapq.heappop(heap)
-            if node.expanded:
-                continue
-            # jedna rodzina wariantów nie może zabrać więcej niż family_share budżetu
-            if (p.family_share < 1 and self.analysed > 100 and node.family
-                    and self.fam_count[node.family] > p.family_share * self.analysed
-                    and demotes < len(heap)):
-                heapq.heappush(heap, (negp * 0.5, node.ply, next(tie), node))
-                demotes += 1
-                continue
-            demotes = 0
-            self._status(f"Analiza: {self._line_text(node)}")
-            for child in self.expand(node):
-                if child.ply >= p.max_plies:
+        if self.job:  # „Przerwij” i „Zakończ” przerywają też bieżącą analizę silnika
+            self.eng.stop = engine_mod.any_event(self.job.cancel, self.job.finish)
+        try:
+            while heap and not self._stop_expanding():
+                if time.time() - last_refresh > QUEUE_REACH_EVERY:
+                    last_refresh = time.time()
+                    t0 = time.time()
+                    for n in self._refresh_queue():
+                        heapq.heappush(heap, (*self._qkey(n), n.ply, next(tie), n))
+                    self.timing["queue"] += time.time() - t0
+                every = max(REBALANCE_EVERY, len(self.nodes) // 1000)
+                if p.spread > 0 and expansions and expansions % every == 0:
+                    expansions += 1
+                    t0 = time.time()
+                    self._reshare()
+                    heap = [(*self._qkey(n), n.ply, next(tie), n) for n in self.nodes.values()
+                            if not n.expanded and n.ply < p.max_plies]
+                    heapq.heapify(heap)
+                    self.timing["queue"] += time.time() - t0
+                    self.counts["rebuilds"] += 1
+                    if not heap:
+                        break
+                tier, negp, _, _, node = heapq.heappop(heap)
+                if node.expanded:
                     continue
-                heapq.heappush(heap, (-child.prio, child.ply, next(tie), child))
-            self._maybe_checkpoint()
-        res = self.results(verify=not self._cancelled())
+                if p.spread > 0:
+                    k = self._qkey(node)
+                    if k[0] > tier or (k[0] == tier and k[1] > negp * 0.99):
+                        heapq.heappush(heap, (*k, node.ply, next(tie), node))  # przydział przekroczony
+                        self.counts["requeued"] += 1
+                        continue
+                elif (p.family_share < 1 and self.analysed > 100 and node.family
+                      and self.fam_count[node.family] > p.family_share * self.analysed
+                      and demotes < len(heap)):
+                    # bez rozdziału budżetu: jedna rodzina nie zabierze więcej niż family_share
+                    heapq.heappush(heap, (tier, negp * 0.5, node.ply, next(tie), node))
+                    demotes += 1
+                    continue
+                demotes = 0
+                self._status(f"Analiza: {self._line_text(node)}")
+                try:
+                    kids = self.expand(node)
+                    errors_in_row = 0
+                except engine_mod.AnalysisStopped:
+                    node.expanded = False  # przerwane w połowie - pozycja zostaje nierozwinięta
+                    break
+                except engine_mod.EngineFailure as exc:
+                    node.expanded = False
+                    self.engine_error = str(exc)
+                    self._status(f"Silnik przestał działać - kończę szukanie bez weryfikacji ({exc})")
+                    break
+                except Exception as exc:  # noqa: BLE001 - błąd jednej pozycji nie kończy szukania
+                    traceback.print_exc()
+                    node.terminal = "błąd"
+                    self.errors.append(f"{self._line_text(node)}: {type(exc).__name__}: {exc}")
+                    errors_in_row += 1
+                    if errors_in_row >= MAX_ERRORS:
+                        self.engine_error = f"{MAX_ERRORS} błędów z rzędu, ostatni: {type(exc).__name__}: {exc}"
+                        break
+                    continue
+                for child in kids:
+                    if child.ply >= p.max_plies:
+                        continue
+                    heapq.heappush(heap, (*self._qkey(child), child.ply, next(tie), child))
+                expansions += 1
+                self._maybe_checkpoint()
+            if not heap:
+                self.limits_hit.add("tree_done")
+            # weryfikację przerywa tylko „Przerwij” („Zakończ i zweryfikuj” ma ją wykonać)
+            self.eng.stop = engine_mod.any_event(self.job.cancel) if self.job else None
+            res = self.results(verify=not self._cancelled() and not self.engine_error)
+        finally:
+            self.eng.stop = None
         self.calib.save()
         return res
 
@@ -973,6 +1280,8 @@ class Searcher:
             self.job.on_checkpoint(res)
         except Exception:  # pragma: no cover - zapis częściowy nie może przerwać szukania
             traceback.print_exc()
+        finally:
+            self._alive_ids = None  # w trakcie szukania nic nie jest odcięte; zbiór byłby nieaktualny
 
     def _caps(self) -> tuple[int, int, int]:
         a = self.analysed
@@ -993,6 +1302,45 @@ class Searcher:
             if refuted:
                 n.moment = None
 
+    def _verify_estimate(self) -> float:
+        """Szacowany czas (s) weryfikacji jednego wyniku: mediana analizy z szukania × koszt
+        większej głębokości."""
+        times = list(getattr(self.eng, "_times", []) or [])
+        base = sorted(times)[len(times) // 2] if times else 10.0
+        extra = max(0, p_depth(self.p) - self.p.depth)
+        return max(1.0, base * VERIFY_COST ** extra * VERIFY_ITEM_ANALYSES)
+
+    def _fit_plan(self, nt: int, nh: int, nn: int) -> tuple[int, int, int, float]:
+        """Plan weryfikacji dopasowany do czasu, który został (gdy jest limit) - żeby podsumowanie
+        nie obiecywało 26 sprawdzonych wyników, gdy zmieści się 4."""
+        est = self._verify_estimate()
+        end = self._verify_end()
+        total = nt + nh + nn
+        if not end or not total:
+            return nt, nh, nn, est
+        cap = max(3, int((end - time.time()) / est))
+        if total <= cap:
+            return nt, nh, nn, est
+        k = cap / total
+        fit = [max(1, round(x * k)) if x else 0 for x in (nt, nh, nn)]
+        return fit[0], fit[1], fit[2], est
+
+    def _verify_item(self, kind: str, item, ver: dict, nt: int, nh: int) -> None:
+        if kind == "traps":
+            self._status(f"Weryfikacja pułapki {ver['traps'] + 1}/{nt}: {self._line_text(item)}")
+            self.verify_paths([item])
+            if self._alive(item) and item.verified is not False:
+                self.reverify_opponent(item)
+        elif kind == "lines":
+            self._status(f"Weryfikacja linii {ver['lines'] + 1}/{nh}")
+            node = item["node"]
+            self.verify_paths([node])
+            if self._alive(node):  # momenty z bieżącej drogi (po odcięciach mogła się zmienić)
+                for m in [x for x in node.path() if x.moment is not None and not x.refuted]:
+                    self.reverify_opponent(m)
+        else:
+            self._verify_novelty(item)
+
     def results(self, verify: bool, rarity: bool = True) -> dict:
         self._mark_alive()
         self._recalibrate()
@@ -1006,7 +1354,9 @@ class Searcher:
             nt = min(60, len(traps), max(10, round(0.2 * min(len(traps), self._caps()[0]))))
             nh = min(25, len(lines), max(8, round(0.2 * min(len(lines), self._caps()[1]))))
             nn = min(25, len(novs), max(10, round(0.2 * min(len(novs), self._caps()[2]))))
-            ver.update(planned={"traps": nt, "lines": nh, "novelties": nn})
+            self._verify_t0 = time.time()
+            nt, nh, nn, est = self._fit_plan(nt, nh, nn)
+            ver.update(planned={"traps": nt, "lines": nh, "novelties": nn}, item_estimate=round(est))
             self._status("Weryfikacja najlepszych wyników…")
             # Na przemian pułapka, linia, nowinka (według rankingu): gdy skończy się czas,
             # każda grupa ma sprawdzone swoje najlepsze wyniki.
@@ -1022,20 +1372,15 @@ class Searcher:
                 if self._verify_time_over():
                     ver["interrupted"] = True
                     break
-                if kind == "traps":
-                    self._status(f"Weryfikacja pułapki {ver['traps'] + 1}/{nt}: {self._line_text(item)}")
-                    self.verify_paths([item])
-                    if self._alive(item) and item.verified is not False:
-                        self.reverify_opponent(item)
-                elif kind == "lines":
-                    self._status(f"Weryfikacja linii {ver['lines'] + 1}/{nh}")
-                    node = item["node"]
-                    self.verify_paths([node])
-                    if self._alive(node):  # momenty z bieżącej drogi (po odcięciach mogła się zmienić)
-                        for m in [x for x in node.path() if x.moment is not None and not x.refuted]:
-                            self.reverify_opponent(m)
-                else:
-                    self._verify_novelty(item)
+                try:
+                    self._verify_item(kind, item, ver, nt, nh)
+                except (VerifyTimeout, engine_mod.AnalysisStopped):  # przerwane - nie liczymy
+                    ver["interrupted"] = True
+                    break
+                except engine_mod.EngineFailure as exc:
+                    ver["interrupted"] = True
+                    self.engine_error = str(exc)
+                    break
                 if self._verify_time_over():  # przerwane w trakcie - nie liczymy jako sprawdzone
                     ver["interrupted"] = True
                     break
@@ -1057,8 +1402,35 @@ class Searcher:
                            "verified": ver, "calibration": self.calib.summary(),
                            "budget_split": self._budget_split(),
                            "calibration_points": [list(p) for p in self.calib.points],
+                           "telemetry": self._telemetry(),
                            "elapsed": round(time.time() - self.t0)}
         return self.export(traps, lines, novs)
+
+    def _tele_snapshot(self) -> tuple[dict, dict, dict]:
+        """Liczniki współdzielonych silników i Lichess (od startu programu)."""
+        def get(obj):
+            fn = getattr(obj, "telemetry", None)
+            try:
+                return fn() if callable(fn) else {}
+            except Exception:  # noqa: BLE001
+                return {}
+        return get(self.eng), get(self.eng_shallow), get(getattr(self.stats, "lichess", None))
+
+    def _telemetry(self) -> dict:
+        """Na co poszedł czas i co się działo - do wykrywania utykania z danych."""
+        now = self._tele_snapshot()
+        eng, sh, lich = (_delta(now[i], self._tele0[i]) for i in range(3))
+        open_nodes = sum(1 for n in self.nodes.values() if not n.expanded and n.ply < self.p.max_plies)
+        tier1 = 0
+        if self.p.spread > 0 and open_nodes <= 50_000:
+            tier1 = sum(1 for n in self.nodes.values()
+                        if not n.expanded and n.ply < self.p.max_plies and self._overuse(n) > OVERUSE)
+        return {"engine": eng, "shallow_engine": sh, "lichess": lich,
+                "seconds": {k: round(v, 1) for k, v in self.timing.items()},
+                "counts": dict(self.counts), "open": open_nodes, "over_share": tier1,
+                "max_ply": max((n.ply for n in self.nodes.values() if n.expanded), default=0),
+                "limits": sorted(self.limits_hit), "errors": self.errors[:10],
+                "engine_error": self.engine_error}
 
     def _budget_split(self) -> list[dict]:
         """Pierwsze ruchy przeciwnika: udział w partiach (p) i w przeanalizowanych pozycjach."""
@@ -1082,7 +1454,8 @@ class Searcher:
         out = []
         for u, c in sorted(opp.children.items(), key=lambda kv: -opp.edge_p.get(kv[0], 0)):
             out.append({"san": opp.board.san(chess.Move.from_uci(u)), "p": round(opp.edge_p.get(u, 0), 4),
-                        "analysed": cnt[u], "share": round(cnt[u] / total, 4)})
+                        "analysed": cnt[u], "share": round(cnt[u] / total, 4),
+                        "target": round(max(c.share, 0.0) / max(opp.share, 1e-12), 4)})
         return out
 
     # ------------------------------------------------------------ wyniki: pułapki
@@ -1214,9 +1587,11 @@ class Searcher:
         if n.id in cache:
             return cache[n.id]
         self._status(f"Weryfikacja: {self._line_text(n)}")
-        lines = self.eng.analyse(n.board, depth=p_depth(self.p), multipv=1)
+        lines = self._vanalyse(n.board, p_depth(self.p), 1)
         cp = self.my_cp(lines[0]) if lines else (0 if not n.board.is_checkmate() else 10 ** 5)
-        n.my_cp = cp
+        self._vcp[n.id] = cp
+        if not n.move_info:  # pozycja przeciwnika z ocenami ruchów zachowuje oceny z jednej głębokości
+            n.my_cp = cp
         ok = cp >= self.p.min_eval
         cache[n.id] = ok
         n.verified = ok
@@ -1235,7 +1610,7 @@ class Searcher:
             # (transpozycja), sprawdzamy także ją
             for _ in range(5):
                 if self._verify_time_over():
-                    return
+                    raise VerifyTimeout()
                 if not self._alive(t):
                     t.verified = False
                     break
@@ -1256,13 +1631,20 @@ class Searcher:
 
     def reverify_opponent(self, n: Node) -> None:
         """Czy "błąd" przeciwnika nadal jest błędem na głębokości weryfikacji + głębokość ukrycia."""
-        if n.reverified or not n.move_info or self._verify_time_over():
+        if n.reverified or not n.move_info:
             return
-        n.reverified = True
-        cands = [d["uci"] for d in n.move_info]
+        if self._verify_time_over():
+            raise VerifyTimeout()
+        # Ponownie oceniamy tylko ruchy, które decydują o wyniku: najlepszy, najczęstsze dobre
+        # i najczęstsze złe (MultiPV 3-6 zamiast wszystkich ~10). Reszta zostaje z oceną z szukania.
+        good = sorted((d for d in n.move_info if d["loss"] < MISTAKE), key=lambda d: -d["p"])
+        bad = sorted((d for d in n.move_info if d["loss"] >= MISTAKE), key=lambda d: -d["p"])
+        best = [d for d in n.move_info if d.get("best")]
+        cands = list(dict.fromkeys(d["uci"] for d in best + good[:REVERIFY_GOOD] + bad[:REVERIFY_BAD]))
         if len(cands) >= 2:
-            lines = self.eng.analyse(n.board, depth=p_depth(self.p), multipv=len(cands),
-                                     moves=[chess.Move.from_uci(u) for u in cands])
+            lines = self._vanalyse(n.board, p_depth(self.p), len(cands),
+                                   [chess.Move.from_uci(u) for u in cands])
+            n.reverified = True
             if lines:
                 evals = {l.move: self.my_cp(l) for l in lines}
                 pvs = {l.move: l.pv for l in lines}
@@ -1270,6 +1652,7 @@ class Searcher:
                     evals.setdefault(d["uci"], d["cp"])
                 # bez płytkiej analizy - ukrycie liczy dokładniej _hidden_depth niżej
                 self._score_opponent(n, evals, pvs, shallow=False)
+        n.reverified = True
         if n.error < MIN_ERROR_CHANCE or not any(d["loss"] >= MISTAKE for d in n.move_info):
             n.refuted = True
             n.moment = None
@@ -1310,11 +1693,12 @@ class Searcher:
             return
         parent = n.parent
         self._status(f"Weryfikacja nowinki: {self._line_text(n)}")
-        best = self.eng.analyse(parent.board, depth=p_depth(self.p), multipv=1)
-        if best and n.my_cp is not None:
+        best = self._vanalyse(parent.board, p_depth(self.p), 1)
+        my = self._vcp.get(n.id, n.my_cp)
+        if best and my is not None:
             best_cp = self.my_cp(best[0])
-            loss = max(0, best_cp - n.my_cp)
-            n.novelty.update({"best_cp": best_cp, "best_move": best[0].move, "loss": loss})
+            loss = max(0, best_cp - my)
+            n.novelty.update({"best_cp": best_cp, "best_move": best[0].move, "loss": loss, "checked": True})
             if loss > self.p.novelty_max_loss:
                 n.verified = False
                 n.novelty["rejected"] = True
@@ -1322,9 +1706,10 @@ class Searcher:
     def verify_novelties(self, novs: list[Node]) -> int:
         done = 0
         for n in novs:
-            if self._verify_time_over():
+            try:
+                self._verify_novelty(n)
+            except VerifyTimeout:
                 break
-            self._verify_novelty(n)
             done += 1
         return done
 
@@ -1389,6 +1774,7 @@ class Searcher:
                 "ev": round(t.ev, 4) if t.ev is not None else None, "gain": round(g, 4),
                 "per100": round(t.reach * g * 100, 3),
                 "line_net": self.line_net(t), "hidden_max": t.hidden_max,
+                "pop_reach": self.pop_reach(t),
                 "confidence": self.confidence(t),
                 "local_games": t.local_games, "lichess_games": t.lichess_games,
                 "opponent": self._opp_info(t, {d["uci"] for d in bad}),
@@ -1405,6 +1791,7 @@ class Searcher:
                               "entry_reach": round(h["entry_reach"], 5),
                               "exp_errors": round(h["exp_errors"], 4),
                               "score": round(h["score"], 5), "verified": n.verified,
+                              "reverified": all(x.reverified for x in n.path() if x.moment is not None),
                               "cost": self.cost(n),
                               "local_games": n.local_games, "lichess_games": n.lichess_games})
         nov_list = []
@@ -1439,7 +1826,8 @@ class Searcher:
                 "share": nv.get("share"), "local": nv.get("local"), "lichess": nv.get("lichess"),
                 "rare_only": nv.get("rare_only", False),
                 "follow": nv.get("follow"), "out_of_book": nv.get("out_of_book"),
-                "score": nv.get("score"), "verified": n.verified, "value": round(n.value, 4),
+                "score": nv.get("score"), "verified": n.verified, "checked": nv.get("checked", False),
+                "value": round(n.value, 4),
                 "error": round(n.error, 4), "trick": round(n.trick, 4),
                 "reach": round(n.reach, 5),
                 "replies": replies,
@@ -1473,7 +1861,7 @@ def find_hidden_depth(eng: engine_mod.Engine, board: chess.Board, gm: str, bm: s
     return None
 
 
-REFUTATION_PLIES = 9  # zły ruch + 4 ruchy kary z każdej strony
+REFUTATION_PLIES = 10  # zły ruch + kara; parzyste, żeby ostatni ruch należał do nas, a nie do przeciwnika
 
 
 def refutation(board: chess.Board, pv: list[str], plies: int = REFUTATION_PLIES) -> dict | None:
@@ -1491,6 +1879,12 @@ def refutation(board: chess.Board, pv: list[str], plies: int = REFUTATION_PLIES)
         uci.append(u)
         b.push(mv)
     return {"uci": uci, "san": san} if len(uci) >= 2 else None
+
+
+def _delta(now: dict, start: dict) -> dict:
+    """Liczniki z tego szukania: różnica liczb, pozostałe pola bez zmian."""
+    return {k: (v - start.get(k, 0) if isinstance(v, (int, float)) and not isinstance(v, bool) else v)
+            for k, v in now.items()}
 
 
 def p_depth(p: SearchParams) -> int:

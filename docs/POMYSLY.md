@@ -16,7 +16,10 @@ trudnych linii), 2.6 / 0.4 (kalibracja), 0.1–0.3 (ranking, różnorodność, p
 (konfigurowalne), 5 (Maia-3 jako opcja – wymaga instalacji), 6.1 (przeciwnik: Lichess, chess.com, baza),
 6.6 (kolejka), 0.7 (błąd historii ruchów).
 Nie robimy (decyzja): 2.2 (czy ja znajdę karę), 6.2 (import repertuaru), 6.3 (trening), 6.4 („co mi grozi”).
-Do zrobienia: 3.3 (asymetria przygotowania), 3.4 (dwufazowe MultiPV), 6.5 (repertuar z wielu wyszukiwań).
+Zrobione 29.11.2026: 3.3 (asymetria przygotowania – „przeciwnicy widzą ją …”), 3.4 (dwufazowe MultiPV),
+6.5 (repertuar z wielu wyszukiwań – „Repertuar ★”), Maia-3 79M jako domyślna, wznowienie („Szukaj dalej”).
+Odłożone (decyzja 29.11): czas namysłu z Mai-3 (głowica „ponder”), wynik partii ludzi z głowicy wartości
+Mai-3, osobny ranking gracza i przeciwnika.
 
 ## Najważniejsze w skrócie (po nocnym szukaniu)
 

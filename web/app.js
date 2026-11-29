@@ -143,11 +143,22 @@ function askPromotion() {
 // ------------------------------------------------------------------ silnik i statystyki
 
 let engineToken = 0;
-async function loadEngine(fen) {
+let engineTimer = null;
+let engineAbort = null;
+// Analiza na żywo z opóźnieniem (szybkie przeklikiwanie pozycji nie wysyła kilkudziesięciu
+// analiz) i z anulowaniem poprzedniego zapytania.
+function loadEngine(fen) {
   const my = ++engineToken;
   $("#engine-lines").innerHTML = '<span class="muted">liczę…</span>';
+  clearTimeout(engineTimer);
+  if (engineAbort) engineAbort.abort();
+  engineTimer = setTimeout(() => runEngine(fen, my), 300);
+}
+
+async function runEngine(fen, my) {
+  engineAbort = new AbortController();
   try {
-    const r = await api(`/api/analyse?fen=${encodeURIComponent(fen)}&depth=18&multipv=3`);
+    const r = await api(`/api/analyse?fen=${encodeURIComponent(fen)}&depth=18&multipv=3`, { signal: engineAbort.signal });
     if (my !== engineToken) return;
     if (!r.lines.length) { $("#engine-lines").textContent = "koniec partii"; $("#eval-badge").textContent = ""; return; }
     $("#eval-badge").textContent = fmtEval(r.lines[0].cp, r.lines[0].mate);
@@ -158,6 +169,7 @@ async function loadEngine(fen) {
         <span class="wdl" title="WDL (promile): wygrana białych / remis / wygrana czarnych">${w[0]}/${w[1]}/${w[2]}</span></div>`;
     }).join("") + `<div class="muted small">${r.engine}, głębokość ${r.lines[0].depth}</div>`;
   } catch (e) {
+    if (e.name === "AbortError") return;
     if (my === engineToken) $("#engine-lines").textContent = "Błąd silnika: " + e.message;
   }
 }
@@ -273,6 +285,8 @@ function searchParams() {
     depth: +$("#p-depth").value,
     depth_min: Math.min(+$("#p-depth-min").value, +$("#p-depth").value),
     verify_depth: +$("#p-vdepth").value,
+    verify_minutes: +$("#p-vmin").value || 0,
+    opp_extra_shallow: $("#p-extra-shallow").checked,
     my_candidates: +$("#p-cands").value,
     opp_max_replies: +$("#p-replies").value,
     opp_coverage: +$("#p-cover").value,
@@ -289,10 +303,12 @@ function searchParams() {
     min_reach: +$("#p-min-reach").value / 100,
     family_quota: +$("#p-fam-quota").value,
     family_share: +$("#p-fam-share").value / 100,
+    spread: Math.max(0, Math.min(1, +$("#p-spread").value || 0)),
     // droga od początku partii do tej pozycji (zapisywana razem z wynikami)
     pre_fen: state.startFen,
     pre_moves: state.moves.slice(0, state.cursor).map((m) => m.uci),
     opponent: $("#p-opponent").value,
+    resume_of: state.resumeOf || "",
   };
 }
 
@@ -313,6 +329,8 @@ function applyParams(p) {
   set("#p-mode", p.deadline && p.deadline * 1000 > Date.now() + 6 * 60000 ? "time" : "budget");
   updateModeUI();
   set("#p-depth", p.depth); set("#p-vdepth", p.verify_depth);
+  set("#p-vmin", p.verify_minutes);
+  if (p.opp_extra_shallow !== undefined) $("#p-extra-shallow").checked = !!p.opp_extra_shallow;
   set("#p-depth-min", p.depth_min ? p.depth_min : p.depth);
   set("#p-cands", p.my_candidates); set("#p-replies", p.opp_max_replies); set("#p-cover", p.opp_coverage);
   $("#p-lichess").checked = p.use_lichess !== false;
@@ -327,6 +345,7 @@ function applyParams(p) {
   if (p.min_reach !== undefined) set("#p-min-reach", +(p.min_reach * 100).toFixed(2));
   set("#p-fam-quota", p.family_quota);
   if (p.family_share !== undefined) set("#p-fam-share", Math.round(p.family_share * 100));
+  if (p.spread !== undefined) set("#p-spread", p.spread);
   if (p.opponent !== undefined && [...$("#p-opponent").options].some((o) => o.value === p.opponent)) set("#p-opponent", p.opponent);
   state.orientation = p.color;
 }
@@ -339,6 +358,7 @@ function saveHistory(jobId) {
 async function startSearch() {
   try {
     const info = await api("/api/search", { method: "POST", body: { params: searchParams() } });
+    state.resumeOf = "";
     saveHistory(info.id);
     if (state.job) {  // już coś liczy - nowe czeka w kolejce
       refreshQueue();
@@ -485,6 +505,7 @@ function renderResults() {
   renderNovelties(res);
   renderTree(res);
   $("#btn-close-res").classList.remove("hidden");
+  $("#btn-continue").classList.toggle("hidden", !res.params);
   syncResults();
 }
 
@@ -498,6 +519,7 @@ function closeResult() {
   for (const t of ["traps", "hard", "nov", "tree"]) $("#tab-" + t).innerHTML = "";
   $("#saved").value = "";
   $("#btn-close-res").classList.add("hidden");
+  $("#btn-continue").classList.add("hidden");
   if (!state.job) $("#job").textContent = "";
   state.arrows = [];
   board.set({ arrows: [] });
@@ -759,12 +781,28 @@ function rawItems(kind) {
   return kind === "traps" ? res.traps || [] : kind === "hard" ? res.hard_lines || [] : res.novelties || [];
 }
 
+// Pełna weryfikacja: nasze ruchy sprawdzone ORAZ (pułapki, trudne linie) błąd przeciwnika albo (nowinki) strata.
+function fullyVerified(kind, it) {
+  if (it.verified !== true) return false;
+  if (kind === "traps") return it.reverified === true;
+  if (kind === "hard") return it.reverified !== false;  // starsze zapisy nie mają pola
+  if (kind === "nov") return it.checked !== false;  // starsze zapisy nie mają pola
+  return true;
+}
+
+function verifiedTag(kind, it) {
+  if (it.verified !== true) return "";
+  return fullyVerified(kind, it)
+    ? '<span class="tag ok" title="Twoje ruchy w linii i błąd przeciwnika sprawdzone na większej głębokości">✓ zweryfikowane</span>'
+    : '<span class="tag" title="Twoje ruchy w linii sprawdzone na większej głębokości, ale błędu przeciwnika (albo straty nowinki) nie zdążono sprawdzić; oceny pochodzą z głębokości szukania">✓ tylko ruchy</span>';
+}
+
 function keepFn(kind, f = resFilter(kind)) {
   const list = rawItems(kind);
   return (i) => {
     const it = list[i];
     if (f === "star") return !!mark(kind, it).star;
-    if (f === "verified") return it.verified === true;
+    if (f === "verified") return it.verified === true && fullyVerified(kind, it);
     if (f === "hidden") return !!it.hidden;
     if (f === "sure") return it.confidence ? it.confidence === "games" || it.confidence === "hidden" : !!it.hidden || (it.games_total || 0) >= 30;
     if (f === "tn") return it.games === 0;
@@ -941,8 +979,22 @@ function statsLine(res) {
   const bs = st.budget_split;
   if (bs && bs.length > 1) {
     parts.push("budżet: " + bs.slice(0, 5).map((b) =>
-      `<span title="${pctStr(b.p)} partii, ${b.analysed} przeanalizowanych pozycji">${esc(b.san)} ${pctStr(b.p)}→${pctStr(b.share)}</span>`).join(", "));
+      `<span title="${pctStr(b.p)} partii, ${b.analysed} przeanalizowanych pozycji${b.target != null ? `, przydział budżetu ${pctStr(b.target)}` : ""}">${esc(b.san)} ${pctStr(b.p)}→${pctStr(b.share)}${b.target != null ? ` (cel ${pctStr(b.target)})` : ""}</span>`).join(", "));
   }
+  const tl = st.telemetry;
+  if (tl) {
+    const warn = [];
+    if (tl.engine_error) warn.push(`silnik: ${esc(tl.engine_error)} – wyniki bez weryfikacji`);
+    if (tl.engine && tl.engine.restarts) warn.push(`silnik uruchamiany ponownie ${tl.engine.restarts}×`);
+    if ((tl.limits || []).includes("nodes")) warn.push("osiągnięto limit wielkości drzewa");
+    if (tl.errors && tl.errors.length) warn.push(`${tl.errors.length} ${plural(tl.errors.length, "pozycja", "pozycje", "pozycji")} z błędem`);
+    if (tl.lichess && tl.lichess.pauses) warn.push(`Lichess: ${tl.lichess.pauses} ${plural(tl.lichess.pauses, "pauza", "pauzy", "pauz")} (limit zapytań / brak odpowiedzi)`);
+    if (warn.length) parts.push(`<b class="warntxt">${warn.join("; ")}</b>`);
+    const e = tl.engine || {};
+    const sec = tl.seconds || {};
+    parts.push(`<span class="muted" title="Silnik: ${e.calls || 0} analiz, ${e.cache_hits || 0} z pamięci ocen, ${e.truncated || 0} skończonych limitem czasu. Model ludzi i statystyki: ${Math.round(sec.policy || 0)} s. Kolejka: ${Math.round(sec.queue || 0)} s. Powtórzenia: ${(tl.counts || {}).repetitions || 0}. Najgłębszy półruch: ${tl.max_ply}. Otwarte pozycje: ${tl.open}">czas silnika ${fmtTime(e.busy_s || 0)}${e.cache_hits ? `, ${e.cache_hits} ocen z pamięci` : ""}</span>`);
+  }
+  if (res.params && res.params.resume_of) parts.push(`kontynuacja szukania ${esc(res.params.resume_of)}`);
   if (res.human_model) parts.push(`model: ${esc(res.human_model)}`);
   if (res.opponent) parts.push(`przeciwnik: ${esc(res.opponent.name)} (${res.opponent.games} partii)`);
   return parts.join(" · ") + "." + (res.partial ? ' <b class="warntxt">Wyniki częściowe (bez weryfikacji).</b>' : "");
@@ -951,6 +1003,19 @@ function statsLine(res) {
 function fillReal() { $$("#tab-traps [data-real]").forEach((e) => (e.innerHTML = realHtml(+e.dataset.real))); }
 
 // ------------------------------------------------------------------ szukaj głębiej
+
+// „Szukaj dalej”: te same ustawienia i pozycja; już policzone pozycje przychodzą z pamięci ocen
+// silnika i Lichess, więc nowe szukanie szybko odtwarza drzewo i idzie dalej.
+async function searchContinue() {
+  const res = state.result;
+  if (!res || !res.params) return;
+  applyParams(res.params);
+  state.resumeOf = res.id;
+  if ($("#p-mode").value !== "time") $("#p-budget").value = Math.max(+$("#p-budget").value || 0, 2 * (res.analysed || 0));
+  await loadLine(res, [], []);
+  $("#job").textContent = "Ustaw liczbę pozycji albo godzinę końca i kliknij Szukaj – policzone już pozycje wezmą się z pamięci (szybko).";
+  $("#btn-search").scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
 
 async function searchDeeper(line) {
   const res = state.result;
@@ -1056,6 +1121,7 @@ function renderTraps(res) {
         </div>
         <div class="trap-meta">
           <span title="Szansa, że przeciwnik swoimi typowymi ruchami doprowadzi do tej pozycji">dojście <b>${reachStr(t.reach)}</b></span>
+          ${t.pop_reach != null && t.reach > 0 ? `<span class="${t.pop_reach < t.reach / 3 ? "goodtxt" : "muted"}" title="Jak często gracz z tego rankingu w ogóle trafia na tę pozycję (na Twoich ruchach liczy się, jak często grają je ludzie). Dużo mniej niż dojście = asymetria przygotowania: Ty tę linię wybierasz, on spotyka ją rzadko i zna ją gorzej">przeciwnicy widzą ją ${t.pop_reach === 0 ? "prawie nigdy" : `w ${reachStr(t.pop_reach)} partii${t.pop_reach < t.reach / 3 ? ` (${Math.round(t.reach / t.pop_reach)}× rzadziej)` : ""}`}</span>` : ""}
           <span title="Ile % ludzi popełnia tu błąd${t.calibrated ? ` (model: ${pctStr(t.error_raw || 0)}, po kalibracji na partiach)` : ""}">błąd <b>${pctStr(t.error_chance)}</b></span>
           <span title="Średnio ile % szansy wygranej przeciwnik tu oddaje">siła <b>${(t.trick * 100).toFixed(1)}</b></span>
           ${t.gain != null ? `<span title="O ile rośnie Twój oczekiwany wynik w tej pozycji dzięki ludzkim błędom">zysk <b>+${(t.gain * 100).toFixed(1)}%</b></span>` : ""}
@@ -1065,7 +1131,7 @@ function renderTraps(res) {
           ${hiddenTag(t)}
           ${t.calibrated ? `<span class="tag soft" title="${t.games_total ? `Tylko ${t.games_total} partii - błąd w dużej części przewiduje model` : "Brak partii - błąd przewiduje sam model"}; część z modelu skalibrowano na prawdziwych partiach (przed kalibracją ${pctStr(t.error_raw || 0)})">${t.games_total ? "mało partii" : "bez partii"}</span>` : ""}
           ${t.rare ? '<span class="tag soft" title="Bardzo mała szansa dojścia - poniżej progu z ustawień">rzadkie dojście</span>' : ""}
-          ${t.verified === true ? `<span class="tag ok" title="Twoje ruchy w linii${t.reverified ? " i błąd przeciwnika" : ""} sprawdzone na większej głębokości">✓ zweryfikowane</span>` : ""}
+          ${verifiedTag("traps", t)}
           <span class="muted" title="Liczba partii z tą pozycją (wybrany zakres rankingu)">${gamesStr(t.local_games, t.lichess_games)}</span>
         </div>
       </div>`;
@@ -1119,7 +1185,7 @@ function renderHard(res) {
         <span title="Szansa, że przeciwnik dojdzie do pierwszego trudnego momentu">dojście <b>${reachStr(h.entry_reach)}</b></span>
         ${h.exp_errors != null ? `<span title="Oczekiwana liczba błędów przeciwnika w tej linii na 100 partii od pozycji startowej (uwzględnia szansę dojścia do każdego momentu)">≈ <b>${(h.exp_errors * 100).toFixed(1)}</b> błędów / 100 partii</span>` : ""}
         ${h.cost >= 10 ? `<span class="costtxt" title="Ile oceny oddajesz swoimi ruchami w tej linii">koszt <b>−${(h.cost / 100).toFixed(2)}</b></span>` : ""}
-        ${h.verified === true ? '<span class="tag ok">✓ zweryfikowane</span>' : ""}
+        ${verifiedTag("hard", h)}
         <span class="muted">${gamesStr(h.local_games, h.lichess_games)}</span>
       </div>
     </div>`;
@@ -1174,7 +1240,7 @@ function renderNovelties(res) {
       ${replies ? `<div class="small"><span class="muted">Po nowince:</span> ${replies}</div>` : ""}
       ${follow}
       <div class="trap-meta">
-        ${n.verified === true ? '<span class="tag ok">✓ zweryfikowane</span>' : '<span class="muted">niezweryfikowane</span>'}
+        ${n.verified === true ? verifiedTag("nov", n) : '<span class="muted">niezweryfikowane</span>'}
         ${n.error >= 0.08 ? `<span>od razu błąd u <b>${pctStr(n.error)}</b> ludzi</span>` : ""}
         ${n.follow > 0.001 ? `<span title="Średnio ile % szansy wygranej przeciwnik oddaje w kilku ruchach po nowince (wg modelu ludzkich ruchów)">potem przeciwnik traci <b>${(n.follow * 100).toFixed(1)}%</b></span>` : ""}
         ${n.out_of_book ? '<span class="tag tn" title="Po nowince nie ma żadnych partii - przeciwnik musi myśleć sam">poza teorią</span>' : ""}
@@ -1455,6 +1521,7 @@ $("#saved").onchange = async () => {
   if (r.result) showResult(r.result);
 };
 $("#btn-close-res").onclick = closeResult;
+$("#btn-continue").onclick = searchContinue;
 $("#btn-new").onclick = () => {
   state.startFen = START;
   state.moves = [];
@@ -1585,6 +1652,14 @@ $("#exp-send").onclick = async () => {
   }
 };
 
+$("#btn-rep").onclick = async () => {
+  const color = (state.result && state.result.params && state.result.params.color) || $("#p-color").value;
+  try {
+    const pgn = await api(`/api/repertoire?color=${color}`);
+    try { await navigator.clipboard.writeText(pgn); $("#job").textContent = `Repertuar (${color === "white" ? "białe" : "czarne"}) skopiowany do schowka jako PGN.`; }
+    catch (_) { $("#paste-text").value = pgn; $("#dlg-paste").showModal(); }
+  } catch (e) { $("#job").textContent = e.message; }
+};
 $("#btn-pgn").onclick = async () => {
   const id = (state.result && state.result.id) || $("#saved").value;
   if (!id) return;

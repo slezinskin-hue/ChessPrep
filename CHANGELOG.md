@@ -1,5 +1,70 @@
 # Historia zmian
 
+## [Niewydane]
+
+Zmiany na podstawie przeglądu szukania 6d10b954f7 (27.11.2026) i analizy szukania 7d28e7b5fa.
+
+### Poprawki
+- **Budżet szukania rozkłada się na wszystkie rozgałęzienia**, a nie leci jedną linią. Dotąd pozycje
+  najbardziej prawdopodobnej linii (np. 1. Bb3 przy 86%) miały w kolejce wyższy priorytet niż
+  początek innych ruchów (O-O, 6%), więc w 15-godzinnym szukaniu 2806 z 2807 pozycji przypadło na
+  jeden ruch. Teraz każde poddrzewo ma przydział budżetu (na ruchu przeciwnika ~ p^0,7, na naszym
+  malejący ze stratą ruchu), a poddrzewo, które go przekroczyło, ustępuje innym. Działa na każdym
+  poziomie; przydział wyczerpanych poddrzew (koniec głębokości, wymuszona linia) wraca do
+  rodzeństwa. Ustawienie „Rozdział budżetu na rozgałęzienia" (0 = stare zachowanie). Podsumowanie
+  szukania pokazuje przydział („cel”) obok faktycznego udziału.
+- **Weryfikacja nie przekracza już czasu** w trybie „do godziny”: analizy silnika mają twardy limit
+  czasu (deadline + 5 min), niedokończona analiza jest odrzucana, a rezerwa na weryfikację rośnie
+  z różnicą głębokości weryfikacji i szukania (poprzednio weryfikacja na gł. 27 po szukaniu na 20
+  trwała pół godziny ponad limit i sprawdziła 2 z 10 pułapek).
+- **Znaczek „zweryfikowane”** oznacza teraz pełną weryfikację (nasze ruchy i błąd przeciwnika).
+  Gdy zdążono sprawdzić tylko nasze ruchy, karta ma „✓ tylko ruchy”; filtr „zweryfikowane” też
+  pokazuje tylko pełne. Weryfikacja nie nadpisuje już ocen pozycji przeciwnika inną głębokością niż
+  jego ruchy (psuło „zysk”).
+- Po pierwszym zapisie częściowym zbiór „żywych” węzłów był nieaktualny i dokładne dojście przy
+  transpozycjach w trakcie szukania praktycznie nie działało dla nowych pozycji.
+- Kara za błąd kończyła się ruchem przeciwnika (często biciem), więc końcowa pozycja wyglądała na
+  materialną przewagę przeciwnika; teraz linia ma 10 półruchów i kończy się naszym ruchem.
+
+### Szukanie nie utyka (przegląd 29.11.2026)
+- **Strażnik silnika:** każda analiza ma awaryjny limit czasu (20 × mediana ostatnich analiz, min.
+  2 min), zawieszony albo martwy Stockfish jest zabijany i uruchamiany ponownie. Gdy padnie drugi
+  raz, szukanie kończy się z dotychczasowymi wynikami (bez weryfikacji) zamiast błędem. „Przerwij”
+  i „Zakończ” przerywają też bieżącą analizę (wcześniej czekały na jej koniec, nawet minuty).
+- Błąd jednej pozycji (np. dziwna odpowiedź Lichess, zablokowana pamięć ocen) nie kończy już
+  szukania; dopiero 5 z rzędu.
+- Limit rodziny („maks. udział rodziny w budżecie”) działa razem z rozdziałem budżetu. Wcześniej
+  potrafił kręcić kolejką tysiące razy na każdą pozycję i i tak nie trzymał limitu.
+- Drobne gałęzie (np. ruch grany w 0,07% partii) dostają najwyżej kilka pozycji, zanim ustąpią –
+  wcześniej były zwolnione z pilnowania i potrafiły zabrać 17% budżetu.
+- Pozycja, do której linia główna dochodzi transpozycją, jest rozliczana w budżecie linii głównej,
+  a nie rzadkiej gałęzi, która znalazła ją pierwsza.
+- Powtórzenie pozycji (np. wieczny szach) kończy gałąź jako remis.
+- Limit wielkości drzewa (300 tys. pozycji).
+- Analiza na żywo w oknie w trakcie szukania używa osobnego, lekkiego silnika z limitem 3 s i nie
+  wysyła analizy przy każdym przeklikniętym ruchu.
+
+### Szybciej
+- Rzadsze ruchy przeciwnika (poza „odpowiedziami przeciwnika”) oceniane płycej – liczą się tylko
+  do odsetka błędów. Nowinki w teorii dwufazowo: najpierw wszystkie kandydaty płytko, głęboko tylko
+  obiecujące. Ponowna ocena błędu przy weryfikacji tylko dla najważniejszych ruchów (3–6 zamiast ~10).
+- Weryfikacja planowana według zmierzonego czasu analiz (podsumowanie nie obiecuje 26 wyników,
+  gdy zmieszczą się 4); opcjonalny limit czasu weryfikacji także w trybie liczby pozycji.
+
+### Nowe
+- **Maia-3 79M** – najdokładniejszy model; „automatycznie” wybiera teraz właśnie jego (wagi ok.
+  300 MB pobiorą się przy pierwszym użyciu). Gdy się nie załaduje, program próbuje 23M, 5M, a na
+  końcu Mai-2. Nowy model ma osobną kalibrację – warto puścić ⚙ → Kalibruj model.
+- **Szukaj dalej** (nagłówek „Wyniki”): te same ustawienia i pozycja; policzone pozycje biorą się z
+  pamięci ocen, więc szukanie szybko odtwarza drzewo i idzie dalej (np. po awarii albo „jeszcze 2 h”).
+- **Repertuar ★**: wszystkie wyniki z gwiazdką ze wszystkich wyszukiwań danym kolorem połączone w
+  jedno drzewo PGN (do schowka).
+- **Asymetria przygotowania** na kartach pułapek: jak często gracz z tego rankingu w ogóle widzi
+  tę pozycję (na Twoich ruchach liczy się, jak często grają je ludzie) – np. „25× rzadziej” niż
+  Ty, gdy wybierasz tę linię.
+- Telemetria w podsumowaniu: czas silnika, oceny z pamięci, ponowne uruchomienia silnika, pauzy
+  Lichess, błędy, limity (szczegóły w dymku).
+
 ## [0.6.0] – 2026-11-24
 
 Zmiany na podstawie dwóch przeglądów długiego szukania z Maią-3 (`docs/REVIEW-2026-11-24.md`,

@@ -10,8 +10,10 @@ Oba modele przewidują, jaki ruch zagra człowiek o danym rankingu.
   z Hugging Face do ``models/maia3``. Instalacja (osobno, z repozytorium autorów):
   ``.venv\\Scripts\\python -m pip install git+https://github.com/CSSLab/maia3.git``
 
-Wybór modelu: ``human_model`` w konfiguracji: "auto" (Maia-3, jeśli jest zainstalowana,
-inaczej Maia-2), "maia2", "maia3-5m", "maia3-23m".
+Wybór modelu: ``human_model`` w konfiguracji: "auto" (najlepsza dostępna: Maia-3 79M, jeśli
+Maia-3 jest zainstalowana, inaczej Maia-2), "maia2", "maia3-5m", "maia3-23m", "maia3-79m".
+Gdy większego modelu Mai-3 nie da się załadować (np. brak sieci przy pierwszym pobraniu wag),
+program próbuje kolejno mniejszych (79M → 23M → 5M), a na końcu Mai-2.
 """
 from __future__ import annotations
 
@@ -24,7 +26,10 @@ from .config import CONFIG, ROOT
 
 MAIA_MIN, MAIA_MAX = 1100, 2000       # Maia-2
 MAIA3_MIN, MAIA3_MAX = 600, 2600      # Maia-3 (zakres danych treningowych)
-MODELS = {"maia2": "Maia-2", "maia3-5m": "Maia-3 (5M)", "maia3-23m": "Maia-3 (23M)"}
+MODELS = {"maia2": "Maia-2", "maia3-5m": "Maia-3 (5M)", "maia3-23m": "Maia-3 (23M)",
+          "maia3-79m": "Maia-3 (79M)"}
+BEST_MODEL = "maia3-79m"                       # "auto" = najlepszy dostępny model
+MAIA3_CHAIN = ["maia3-79m", "maia3-23m", "maia3-5m"]  # kolejność zastępstw, gdy model się nie ładuje
 
 
 def maia3_installed() -> bool:
@@ -175,7 +180,7 @@ class Maia3:
     @property
     def label(self) -> str:
         if self.fallback is not None:
-            return f"{self.fallback.label} (Maia-3 nie działa)"
+            return f"{self.fallback.label} (zamiast {MODELS.get(self._name, self._name)}, która się nie ładuje)"
         return MODELS.get(self._name, self._name)
 
     @property
@@ -211,8 +216,13 @@ class Maia3:
                 self._all_dict = {m: i for i, m in enumerate(self._all)}
             except BaseException as exc:  # parse_args może zgłosić SystemExit
                 self.error = f"{type(exc).__name__}: {exc}"
-                print(f"[maia3] Nie udało się załadować modelu: {self.error} - używam Mai-2")
-                self.fallback = Maia()
+                smaller = MAIA3_CHAIN[MAIA3_CHAIN.index(self._name) + 1:] if self._name in MAIA3_CHAIN else []
+                if smaller:
+                    print(f"[maia3] Nie udało się załadować {self._name}: {self.error} - próbuję {smaller[0]}")
+                    self.fallback = Maia3(smaller[0])
+                else:
+                    print(f"[maia3] Nie udało się załadować modelu: {self.error} - używam Mai-2")
+                    self.fallback = Maia()
         if self.fallback is not None:
             return self.fallback.load()
         return True
@@ -297,7 +307,7 @@ _shared_name: str | None = None
 def resolve_name(name: str | None = None) -> str:
     name = (name or CONFIG.get("human_model") or "auto").lower()
     if name == "auto":
-        return "maia3-5m" if maia3_installed() else "maia2"
+        return BEST_MODEL if maia3_installed() else "maia2"
     if name.startswith("maia3") and not maia3_installed():
         return "maia2"
     return name if name in MODELS else "maia2"

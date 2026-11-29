@@ -60,6 +60,10 @@ class LichessExplorer:
         self._blocked_until = 0.0
         self.error: str | None = None
         self.session = requests.Session()
+        self.stats = {"requests": 0, "cache_hits": 0, "pauses": 0, "errors": 0, "skipped_paused": 0}
+
+    def telemetry(self) -> dict:
+        return dict(self.stats)
 
     @property
     def enabled(self) -> bool:
@@ -68,14 +72,23 @@ class LichessExplorer:
     def _get(self, path: str, params: dict) -> dict | None:
         req = requests.Request("GET", self.URL + path, params=params).prepare()
         url = req.url
-        with self._lock:
-            row = self.db.execute("SELECT ts, body FROM cache WHERE url=?", (url,)).fetchone()
+        try:
+            with self._lock:
+                row = self.db.execute("SELECT ts, body FROM cache WHERE url=?", (url,)).fetchone()
+        except sqlite3.Error:
+            row = None
         if row and time.time() - row[0] < CACHE_TTL:
-            return json.loads(row[1])
+            try:
+                data = json.loads(row[1])
+                self.stats["cache_hits"] += 1
+                return data
+            except ValueError:
+                pass  # uszkodzony wpis - pytamy jeszcze raz
         if not self.enabled:
             self.error = "Brak tokenu Lichess"
             return None
         if time.time() < self._blocked_until:
+            self.stats["skipped_paused"] += 1
             return None  # po 429 przez minutę nie pytamy (szukanie idzie dalej bez Lichess)
         for attempt in range(2):
             with self._lock:
@@ -84,22 +97,26 @@ class LichessExplorer:
                     time.sleep(wait)
                 # Twardy limit czasu: zdarza się, że połączenie (np. przez skaner HTTPS
                 # antywirusa) zawiesza się mimo timeoutu requests - wtedy porzucamy wątek.
+                self.stats["requests"] += 1
                 fut = _HTTP_POOL.submit(self.session.get, url, timeout=(5, 10),
                                         headers={"Authorization": f"Bearer {self.token}"})
                 try:
                     r = fut.result(timeout=HARD_TIMEOUT)
                 except FutureTimeout:
                     self.error = "Lichess nie odpowiada - pauza 60 s"
+                    self.stats["pauses"] += 1
                     self._blocked_until = time.time() + 60
                     self.session = requests.Session()  # nowe połączenie przy następnej próbie
                     return None
                 except requests.RequestException as exc:
                     self.error = f"Błąd sieci: {exc}"
+                    self.stats["errors"] += 1
                     return None
                 finally:
                     self._last = time.time()
             if r.status_code == 429:
                 self.error = "Limit zapytań Lichess - pauza 60 s"
+                self.stats["pauses"] += 1
                 self._blocked_until = time.time() + 60
                 return None
             if r.status_code == 401:
@@ -108,12 +125,21 @@ class LichessExplorer:
             if r.status_code != 200:
                 self.error = f"Lichess HTTP {r.status_code}"
                 return None
-            self.error = None
             body = r.text
-            with self._lock:
-                self.db.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?)", (url, time.time(), body))
-                self.db.commit()
-            return json.loads(body)
+            try:
+                data = json.loads(body)
+            except ValueError:  # 200, ale nie JSON (np. strona błędu pośrednika) - nie zapisujemy
+                self.error = "Lichess zwrócił niepoprawną odpowiedź"
+                self.stats["errors"] += 1
+                return None
+            self.error = None
+            try:
+                with self._lock:
+                    self.db.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?)", (url, time.time(), body))
+                    self.db.commit()
+            except sqlite3.Error:
+                pass  # pamięć odpowiedzi nie może przerwać szukania
+            return data
         return None
 
     @staticmethod

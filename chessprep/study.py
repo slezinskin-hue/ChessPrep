@@ -12,6 +12,7 @@ API Lichess (wymaga tokenu z uprawnieniem study:write):
 """
 from __future__ import annotations
 
+import io
 import re
 from concurrent.futures import TimeoutError as FutureTimeout
 
@@ -145,6 +146,38 @@ def _novelty(root, n: dict, color: str, num: int) -> None:
             _add_comment(node, f"Pułapka po nowince: myli się {_pct(ft.get('error'))}.")
     if n.get("note"):
         _add_comment(end, "Notatka: " + n["note"])
+
+
+def merge_pgns(pgns: list[str], name: str) -> list[str]:
+    """Repertuar: łączy rozdziały (także z różnych wyszukiwań) w jedno drzewo na każdą pozycję
+    startową - wspólne ruchy są wspólną gałęzią, komentarze i oznaczenia się sumują."""
+    games: dict[str, chess.pgn.Game] = {}
+    for txt in pgns:
+        src = chess.pgn.read_game(io.StringIO(txt))
+        if src is None:
+            continue
+        fen = src.headers.get("FEN", chess.STARTING_FEN)
+        dst = games.get(fen)
+        if dst is None:
+            dst = chess.pgn.Game()
+            if fen != chess.STARTING_FEN:
+                dst.setup(chess.Board(fen))
+            dst.headers["Event"] = name
+            for h in ("Orientation",):
+                if h in src.headers:
+                    dst.headers[h] = src.headers[h]
+            games[fen] = dst
+        _graft(src, dst)
+    return [str(g) for g in games.values()]
+
+
+def _graft(src: chess.pgn.GameNode, dst: chess.pgn.GameNode) -> None:
+    if src.comment and src.comment not in dst.comment:
+        dst.comment = (dst.comment + " " + src.comment).strip()
+    dst.nags |= src.nags
+    for v in src.variations:
+        d = dst.variation(v.move) if dst.has_variation(v.move) else dst.add_variation(v.move)
+        _graft(v, d)
 
 
 def build_chapters(result: dict, kind: str, groups: list[dict], prefix: dict | None = None,

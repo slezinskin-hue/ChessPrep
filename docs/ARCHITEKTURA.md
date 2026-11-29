@@ -51,7 +51,7 @@ run.py ──► okno pywebview ──► http://127.0.0.1:8777 (uvicorn + FastA
 |---|---|
 | `__init__.py` | `__version__`, wstrzyknięcie `truststore` (systemowe certyfikaty, np. gdy antywirus skanuje HTTPS). |
 | `config.py` | `CONFIG`, `ROOT`, `DATA_DIR`, `WEB_DIR`, `load()`, `save_local()`. |
-| `engine.py` | `Engine`: UCI przez python-chess, `analyse(board, depth, multipv, moves=None)` zwraca listę `Line` (cp z perspektywy **białych**, WDL, pv). Pamięć ocen w `data/evals/<hash silnika>.sqlite`, klucz: EPD + ograniczenie ruchów (`root`); zapis z większą głębokością lub MultiPV obsłuży też płytsze zapytania. `exact=True`: wynik dokładnie z tej głębokości (czysta pamięć silnika, osobny zapis). `shallow()`: drugi, mały proces silnika do płytkich analiz. `resolve_engine_path()`, `probe()`, `set_engine()`. Bez okna konsoli (`CREATE_NO_WINDOW`). |
+| `engine.py` | `Engine`: UCI przez python-chess, pod nadzorem (`_run`: wątek strażnika – przerwanie na żądanie `Engine.stop` → `AnalysisStopped`, zabicie procesu po `limit + 60 s`; awaryjny limit czasu `safety_time()` = max(120 s, 20 × mediana); po awarii jeden restart, potem `EngineFailure`; `telemetry()`); `live()` – osobny lekki proces do analizy w oknie w trakcie szukania; `analyse(board, depth, multipv, moves=None)` zwraca listę `Line` (cp z perspektywy **białych**, WDL, pv). Pamięć ocen w `data/evals/<hash silnika>.sqlite`, klucz: EPD + ograniczenie ruchów (`root`); zapis z większą głębokością lub MultiPV obsłuży też płytsze zapytania. `exact=True`: wynik dokładnie z tej głębokości (czysta pamięć silnika, osobny zapis). `shallow()`: drugi, mały proces silnika do płytkich analiz. `resolve_engine_path()`, `probe()`, `set_engine()`. Bez okna konsoli (`CREATE_NO_WINDOW`). |
 | `human.py` | Model ludzkich ruchów: `Maia` (Maia-2, rankingi 1100–2000) i `Maia3` (pakiet `maia3`, 600–2600, historia 7 pozycji, głowica W/D/L). `shared()` wybiera wg `human_model` („auto” = Maia-3, jeśli zainstalowana). Gdy zakres rankingu sięga ponad 2600 (dane treningowe Mai-3), Maia-3 dostaje punkty z górnych 200 (np. 2000–3300 → 2400/2500/2600) – lepiej przewiduje ruchy silnej populacji. Gdy Maia-3 nie da się załadować, `Maia3` przekazuje zapytania do Mai-2 (`fallback`), a błąd pokazuje w statusie. `probs(board, elo_min, elo_max, history)` – średnia z ≤ 4 punktów Elo w zakresie, cache LRU. |
 | `calibration.py` | Krzywa „przewidywany odsetek błędów → faktyczny” (`Calibration.apply(pred, klasa)`): pomiar na bazie, dane z wyszukiwań albo krzywa startowa (pkt 3, „Krzywa kalibracji”); `data/calibration.json`, klucz `model|źródło|ranking`. |
 | `calibrate_db.py` | Zadanie „Kalibruj model”: pomiar na losowych pozycjach z partii z lokalnej bazy (pkt 3). |
@@ -135,7 +135,7 @@ przeciwnika, w jego pozycjach (na ruchu jest przeciwnik): `p = (1−λ)·p + λ�
   `novelty_max_games` partii (N; TN = 0) albo udział ≤ `novelty_max_share` („rzadki wariant”).
 * **Ruch przeciwnika** (`_expand_opponent` → `_score_opponent`): płytki przegląd (MultiPV 3,
   głębokość −4), potem kandydaci = ruchy ludzi do pokrycia `opp_coverage` (+ top silnika)
-  oceniani **jednym** MultiPV z `searchmoves`. Dla błędów zapisujemy `pv` (kara, ≤ 9 półruchów).
+  oceniani **jednym** MultiPV z `searchmoves`. Dla błędów zapisujemy `pv` (kara, ≤ 10 półruchów).
   Do drzewa idą dobre ruchy (najwyżej `opp_max_replies`) oraz najlepszy ruch. Pozycje z ≥ 30
   partiami zasilają kalibrację (przewidziany vs faktyczny odsetek złych ruchów).
 * **Mniej zapytań o partie** (`_skip_sources`): gdy każda poprzednia pozycja w drzewie ma 0 partii na
@@ -161,10 +161,67 @@ dzięki temu po trudnym momencie linia jest rozwijana dalej; bezwarunkowe nie po
 głęboko w linie, do których nikt nie dojdzie. Do tego limit `family_share` (domyślnie 50%)
 budżetu na jedną rodzinę (pierwszy ruch + odpowiedź): po przekroczeniu węzeł wraca do kolejki
 z połową priorytetu. Koniec: budżet `budget` (0 = bez limitu), albo w trybie **do godziny**
-(`deadline`) chwila `deadline − rezerwa` (12% czasu, min. 10 min; przy krótkich 20%), albo
+(`deadline`) chwila `deadline − rezerwa` (12% czasu, min. 10 min; przy krótkich 20%; mnożona przez
+1,3 dla każdego półruchu `verify_depth − depth` ponad 3, najwyżej 40% czasu), albo
 „Zakończ i zweryfikuj” (`job.finish`) / „Przerwij” (`job.cancel`, bez weryfikacji). Co 15 min
 zapis wyników częściowych (`results(verify=False, rarity=False)` – bez zapytań do Lichess,
 `partial: true`).
+
+### Rozdział budżetu na rozgałęzienia
+Sam priorytet √(dojście warunkowe · dojście) pozwalał jednej linii zająć cały budżet (głębokie
+pozycje głównej linii mają priorytet wyższy niż początek rzadszego ruchu; w szukaniu 7d28e7b5fa
+2806 z 2807 pozycji poszło w jeden ruch). Dlatego każdy węzeł ma `share` (docelowy udział budżetu
+jego poddrzewa), `used` (pozycje przeanalizowane w poddrzewie) i `w` (waga wśród rodzeństwa).
+Liczone po `bpar`, niezmiennym rodzicu budżetowym (`parent` bywa przepinany przy transpozycjach).
+* `_assign_shares`: udział dzieci = udział rodzica × waga / Σ wag. Na ruchu przeciwnika waga to
+  `max(p, 1e-4)^spread` (`spread` = 0,7), na naszym `mult · exp(−strata/40 cp)` – słabsze odejścia
+  dostają mniej.
+* `_reshare` (co 20 rozwinięć): poddrzewo bez żadnej pozycji do rozwinięcia (koniec głębokości,
+  mat, wymuszona linia) dostaje przydział równy temu, co zużyło, a resztę przydziału rodzica dzielą
+  wagami poddrzewa, które nadal można rozwijać.
+* `_overuse`: największe `used / (share · analysed)` wśród przodków; przodkowie z przydziałem
+  poniżej `MIN_ALLOW` (3) pozycji są pomijani (przy tak małym przydziale nie ma czego pilnować).
+* `_qkey`: najpierw pozycje bez przekroczenia (> 1,05), potem pozostałe z priorytetem osłabionym
+  o kwadrat przekroczenia, więc budżet nie przepada, gdy inne gałęzie się skończyły. Klucz jest
+  sprawdzany przy wyjęciu z kolejki, a co 20 rozwinięć kolejka budowana jest od nowa.
+* Działa od `min(100, budget/5)` pozycji (min. 20); `spread = 0` wyłącza (zostaje `family_share`).
+  Pole w ustawieniach: „Rozdział budżetu na rozgałęzienia". `stats.budget_split` ma przy pierwszych
+  ruchach przeciwnika `target` (przydział) obok faktycznego `share`.
+* Testy: `_synthetic` w `tests/test_reach_calib.py` (86/10/4% daje przy wyłączeniu 99,8/0,2/0,
+  przy 0,7 – 77/14/9; wyczerpana gałąź oddaje przydział rodzeństwu).
+
+### Zabezpieczenia przed utykaniem (0.7)
+* Silnik: zob. `engine.py` w pkt 2. W `Searcher.run` błąd `EngineFailure` kończy rozwijanie, a
+  wyniki powstają bez weryfikacji (`stats.telemetry.engine_error`); `AnalysisStopped` („Przerwij”,
+  „Zakończ”) zostawia pozycję nierozwiniętą. Inny wyjątek przy rozwijaniu oznacza pozycję
+  `terminal = "błąd"`; `MAX_ERRORS` (5) z rzędu kończy szukanie. W weryfikacji `Engine.stop` = tylko
+  „Przerwij”.
+* `family_share` przy `spread > 0` jest częścią `_qkey` (udział rodziny jako jeszcze jedno
+  przekroczenie), a nie osobnym obniżaniem priorytetu (to kręciło kolejką O(N²)).
+* `_overuse` liczy przydział co najmniej `MIN_ALLOW` (3) pozycji – drobne gałęzie dostają kilka
+  pozycji i ustępują.
+* `_add_child`: transpozycja do nierozwiniętej pozycji z dużo większym dojściem przepina `bpar`
+  (`counts.bpar_moved`); `_reshare` sortuje węzły po (półruch, id), bo rodzic budżetowy nie musi być
+  starszy.
+* `_is_repetition`: ta sama pozycja w ostatnich ≤ 8 półruchach bez bić i ruchów pionami →
+  `terminal = "powtórzenie"`, ocena 0. `MAX_NODES` = 300 tys. Przebudowa kolejki co
+  max(20, węzły/1000) rozwinięć.
+* Koszt pozycji: `_expand_opponent` liczy na pełnej głębokości tylko `opp_max_replies` najczęstszych
+  ruchów + najlepszy; resztę (`opp_extra_shallow`) `_shallow_extras` na `depth − 4`, z oceną
+  przesuniętą o różnicę ocen najlepszego ruchu między głębokościami. `_two_phase`
+  (`novelty_two_phase`): MultiPV 8 w teorii najpierw na `depth − 6`, potem pełna głębokość tylko dla
+  top `my_candidates` i ruchów w progach + 40 cp (`TWO_PHASE_MARGIN`). `reverify_opponent` ocenia
+  najlepszy, 2 najczęstsze dobre i 3 najczęstsze złe ruchy.
+* Weryfikacja: `VERIFY_COST` 1,8 na półruch; `_fit_plan` skaluje plan do czasu (`_verify_estimate`
+  = mediana analizy × 1,8^(vd−d) × 3); `verify_minutes` – limit także w trybie liczby pozycji;
+  `_vanalyse` uznaje analizę za przerwaną po liczniku `Engine.truncated`.
+* `stats.telemetry`: silnik/mały silnik/Lichess (różnice liczników od startu szukania), czasy
+  (`policy`, `queue`), liczniki (`requeued`, `rebuilds`, `shallow_extras`, `two_phase_dropped`,
+  `bpar_moved`, `repetitions`), `open`, `over_share`, `max_ply`, `limits`, `errors`.
+* „Szukaj dalej” (`resume_of`): nowe szukanie z tymi samymi parametrami; drzewo odtwarza się z
+  pamięci ocen (SQLite) i Lichess, więc nie trzeba serializować stanu szukania.
+* `pop_reach` (karta pułapki): Π po drodze – na ruchu przeciwnika p, na naszym udział ruchu w
+  partiach (≥ 20 partii, inaczej None). Asymetria przygotowania = dojście / pop_reach.
 
 ### Kolejka
 `JobManager` ma jeden wątek roboczy i kolejkę FIFO: wyszukiwania ruszają w kolejności dodania.
@@ -190,7 +247,9 @@ wyjmuje je z kolejki. Wyszukiwanie „do godziny”, które wychodzi z kolejki, 
   poniżej progu → gałąź odcięta), a w pułapkach i momentach `reverify_opponent`: dobre i złe ruchy
   jeszcze raz jednym MultiPV na `verify_depth` – gdy błąd przestał być błędem, węzeł jest
   `refuted`; potem głębokość ukrycia. W trybie do godziny weryfikacja kończy się najpóźniej 5 min
-  po `deadline` (czas sprawdzany też w środku wyniku; przerwany wynik nie liczy się jako sprawdzony).
+  po `deadline` (każda analiza ma twardy limit czasu `Engine.analyse(max_time=…)`; niedokończona analiza rzuca
+  `VerifyTimeout` i jest odrzucana, bez mieszania ocen z różnych głębokości; przerwany wynik nie liczy się
+  jako sprawdzony, a pułapka bez sprawdzonego błędu przeciwnika dostaje w interfejsie „✓ tylko ruchy").
   `stats.verified`: liczby sprawdzonych, `planned`, `interrupted`, `cut` (pozycje odcięte po naszych
   ruchach). Przed weryfikacją `compute_reach(reparent=True)` ustawia linię każdego wyniku na
   kolejność naszych ruchów, której dotyczy dokładne dojście (`_follow_best`; bez węzłów z nowinką). `stats.budget_split`: pierwsze ruchy przeciwnika – udział w partiach
@@ -275,6 +334,7 @@ trafia do `models/update-result.json` i okno pokazuje go raz. `DELETE /api/updat
 | `POST /api/search/{id}/cancel`, `DELETE /api/search/{id}` | Przerwanie bez weryfikacji, usunięcie (z gwiazdkami). |
 | `GET /api/searches` | Zapisane i trwające wyszukiwania. |
 | `GET /api/search/{id}/pgn` | Całe drzewo jako jeden PGN. |
+| `GET /api/repertoire?color=` | Wyniki z ★ ze wszystkich wyszukiwań tym kolorem jako jedno drzewo PGN (`study.merge_pgns`). |
 | `POST /api/refute` `{fen, uci, depth}` | Kara za ruch (linia silnika od tego ruchu). |
 | `GET /api/search/{id}/real` | Pułapki w prawdziwych partiach: dla każdej pułapki `{local, lichess}` z `total`, `fell`, `fell_pct`, `fell_ci`, `score_after_bad`, `score_ci`, `score_overall`, `small` (95% przedziały Wilsona; wynik z naszej perspektywy). |
 | `POST /api/opponent/load` `{source, name, max_games}`, `GET /api/opponent/status`, `GET /api/opponents`, `DELETE /api/opponent/{key}` | Wczytywanie partii przeciwnika w tle i lista książek. |

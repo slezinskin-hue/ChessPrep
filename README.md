@@ -39,6 +39,7 @@ naprawdę wpadają, linii z kilkoma trudnymi ruchami do znalezienia oraz rzadko 
 | **Długie szukania** | Tryb „do godziny” (np. całą noc do 15:00), zapis wyników co 15 minut, podgląd wyników częściowych, „Zakończ i zweryfikuj”, kolejka kolejnych szukań. |
 | **Rodziny wariantów** | Wyniki o wspólnym początku są zgrupowane i można je zwijać. „Szukaj głębiej” uruchamia nowe wyszukiwanie od wybranej rodziny. |
 | **Repertuar** | Gwiazdki ★ i notatki przy wynikach, filtry (★ moje, zweryfikowane, ukryte, TN). |
+| **Repertuar** | „Repertuar ★” łączy wyniki z gwiazdką ze wszystkich wyszukiwań danym kolorem w jedno drzewo PGN. „Szukaj dalej” kontynuuje szukanie z tymi samymi ustawieniami (policzone pozycje biorą się z pamięci). |
 | **Eksport** | Do studium Lichess, z osobnym rozdziałem dla każdej rodziny, komentarzami, `?`/`!` i karą za błędy. Także PGN do schowka (ChessBase itp.). |
 | **Wyniki ↔ szachownica** | Gdy przesuniesz figury do pozycji, która jest w wynikach, lista sama przewija się do tej karty i ją zaznacza. |
 
@@ -87,9 +88,10 @@ repozytorium autorów:
 .venv\Scripts\python -m pip install git+https://github.com/CSSLab/maia3.git
 ```
 
-Po instalacji (i restarcie programu) ustawienie „Model ludzkich ruchów: automatycznie” samo jej użyje
-(gdyby nie dało się jej załadować, program sam wróci do Mai-2 i pokaże błąd w pasku stanu);
-wagi (~20 MB dla modelu 5M) pobiorą się przy pierwszym użyciu do `models/maia3/`. Kod Mai-3 jest na licencji
+Po instalacji (i restarcie programu) ustawienie „Model ludzkich ruchów: automatycznie” samo użyje
+najlepszego modelu, Mai-3 79M (gdy się nie załaduje – 23M, 5M, a potem Maia-2; błąd widać w pasku
+stanu). Wagi (ok. 300 MB dla 79M, ~20 MB dla 5M) pobiorą się przy pierwszym użyciu do `models/maia3/`.
+Model 79M jest wolniejszy na CPU, ale i tak dużo szybszy od silnika na głębokości szukania. Kod Mai-3 jest na licencji
 AGPL-3.0. Maia-2 słabo przewiduje pierwsze ~10 ruchów partii – tam program i tak opiera się głównie na
 statystykach partii.
 

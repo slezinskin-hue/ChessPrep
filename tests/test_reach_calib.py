@@ -14,6 +14,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import chess  # noqa: E402
+import chess.pgn  # noqa: E402
 
 from chessprep import calibration as C  # noqa: E402
 from chessprep import search as S  # noqa: E402
@@ -151,6 +152,348 @@ def test_migration_dedupe_and_measured():
     cal3 = C.Calibration("maia3-5m", 2000, 3300, "local+masters")
     assert cal3.kind == "measured" and cal3.apply(0.35, "shallow") < cal3.apply(0.35, "deep")
     assert C.Calibration("maia3-5m", 2000, 3300, "players").kind != "measured"
+
+
+def _synthetic(spread, budget=800, dead_first=None, stats=None):
+    """Sztuczne drzewo bez silnika: przeciwnik ma 3 ruchy (86/10/4%), my 3 kandydatów."""
+    sr, root = _searcher(color="black")  # na ruchu przeciwnik (białe)
+    sr.p.spread, sr.p.budget, sr.p.max_plies = spread, budget, 14
+    sr.nodes.clear()  # run() tworzy własny korzeń; stary nie może wejść do kolejki
+    sr.tt.clear()
+    ps = [0.86, 0.10, 0.04]
+
+    def dead(node):  # gałąź wyczerpana: po kilku półruchach wymuszona linia kończy się (np. mat)
+        if dead_first is None or node.ply < 5:
+            return False
+        x = node
+        while x.parent is not None and x.parent.parent is not None:
+            x = x.parent
+        return x.move.uci() == dead_first
+
+    def opp(node):
+        sr.analysed += 1
+        if dead(node):
+            node.terminal = "koniec"
+            return []
+        out = []
+        for mv, pr in zip(list(node.board.legal_moves)[:3], ps):
+            c = sr._add_child(node, mv, pr, pr / ps[0], 1.0, 0)
+            if c is not None:
+                out.append(c)
+        return out
+
+    def mine(node):
+        sr.analysed += 1
+        if dead(node):
+            node.terminal = "koniec"
+            return []
+        return [c for mv in list(node.board.legal_moves)[:3]
+                if (c := sr._add_child(node, mv, 1.0, 1.0, 1.0, 0)) is not None]
+
+    sr._expand_opponent, sr._expand_mine = opp, mine
+    sr.results = lambda verify, rarity=True: {}
+    sr.run()
+    root = sr.root  # run() tworzy własny korzeń
+    # budżet rozliczany jest po rodzicu budżetowym (bpar), jak w Searcher
+    firsts = {c.move.uci(): c.used for c in root.children.values() if c.bpar is root}
+    tot = sum(firsts.values())
+    kids = sorted(root.children.values(), key=lambda c: -c.prob)
+    if stats is not None:
+        stats["kids"], stats["firsts"], stats["sr"] = kids, firsts, sr
+    return [firsts.get(c.move.uci(), 0) / tot for c in kids], [c.share for c in kids]
+
+
+def test_budget_spread_over_first_moves():
+    got, target = _synthetic(0.7)
+    assert abs(sum(target) - 1) < 1e-9 and target[0] > target[1] > target[2]
+    # każdy ruch dostaje mniej więcej swój przydział (nie tylko ten najczęstszy)
+    for g, t in zip(got, target):
+        assert abs(g - t) < 0.08, (got, target)
+    assert got[1] > 0.1 and got[2] > 0.05, got
+
+
+def test_budget_spread_off_keeps_old_behaviour():
+    got, _ = _synthetic(0.0)
+    assert got[0] > 0.9, got
+
+
+def test_budget_spread_deeper_levels():
+    """Przydział obowiązuje na każdym poziomie, nie tylko przy pierwszym ruchu."""
+    sr, root = _searcher(color="black")
+    sr.p.spread = 0.7
+    a = _play(sr, root, "e4", 0.86)
+    b = _play(sr, root, "d4", 0.10)
+    sr._assign_shares(root, [a, b])
+    assert a.share > b.share and abs(a.share + b.share - 1) < 1e-9
+    a1, a2 = _play(sr, a, "c5"), _play(sr, a, "e5")
+    sr._assign_shares(a, [a1, a2])
+    assert abs(a1.share - a.share / 2) < 1e-9 and abs(a2.share - a.share / 2) < 1e-9
+
+
+def test_budget_returns_from_exhausted_branch():
+    """Wyczerpana gałąź (wymuszona linia kończy się po kilku ruchach) oddaje przydział rodzeństwu."""
+    st = {}
+    probe, _ = _synthetic(0.7, 800)
+    first_move = None
+    sr0, root0 = _searcher(color="black")
+    first_move = list(root0.board.legal_moves)[0].uci()  # ruch o p=0,86 (pierwszy z listy)
+    got, _ = _synthetic(0.7, 800, dead_first=first_move, stats=st)
+    used_first = st["firsts"].get(first_move, 0)
+    assert used_first < 200, used_first           # gałąź skończyła się szybko (przydział ok. 600)
+    others = sum(v for k, v in st["firsts"].items() if k != first_move)
+    assert others + used_first >= 780, (others, used_first)  # budżet nie przepadł
+    # reszta rozdzielona między dwa pozostałe ruchy wagami p^0,7 (0,10 : 0,04 → 0,66 : 0,34)
+    b, c = (st["firsts"].get(k.move.uci(), 0) for k in st["kids"][1:])
+    assert 0.55 < b / (b + c) < 0.78, (b, c)
+
+
+def test_budget_parent_survives_reparent():
+    sr, root = _searcher(color="black")
+    a = _play(sr, root, "e4", 0.5)
+    b = _play(sr, root, "d4", 0.5)
+    sr._assign_shares(root, [a, b])
+    c = _play(sr, a, "e5")
+    assert c.bpar is a
+    c.parent = b  # przepięcie linii (compute_reach(reparent=True))
+    assert c.bpar is a
+    sr.analysed = 120
+    a.used, root.used = 50, 60
+    assert abs(sr._overuse(c) - 50 / (a.share * 120)) < 1e-9  # liczy się po a, nie po b
+
+
+def test_budget_no_penalty_for_tiny_allocations():
+    sr, root = _searcher(color="black")
+    sr.p.spread, sr.analysed = 0.7, 200
+    a = _play(sr, root, "e4", 0.9)
+    b = _play(sr, root, "d4", 0.001)
+    sr._assign_shares(root, [a, b])
+    root.used, b.used = 200, 1
+    c = _play(sr, b, "d5")
+    assert b.share * 200 < S.MIN_ALLOW
+    assert sr._overuse(c) <= 1.0 + 1e-9  # przydział < MIN_ALLOW pozycji: kilka pozycji wolno
+    b.used = S.MIN_ALLOW + 1
+    assert sr._overuse(c) > S.OVERUSE    # ale nie więcej - drobna gałąź nie zjada budżetu
+
+
+def test_fair_from_scales_with_budget():
+    sr, _ = _searcher()
+    sr.p.budget = 120
+    assert sr._fair_from() == 24
+    sr.p.budget = 0
+    assert sr._fair_from() == S.FAIR_FROM
+    sr.p.budget = 5000
+    assert sr._fair_from() == S.FAIR_FROM
+
+
+def test_my_move_weight_falls_with_loss():
+    import math
+    sr, root = _searcher()  # na ruchu my
+    a, b = _play(sr, root, "e4"), _play(sr, root, "d4")
+    a.w, b.w = 1.0, math.exp(-60 / S.MY_LOSS_SCALE)
+    sr._assign_shares(root, [a, b])
+    assert a.share > 0.7 and abs(a.share + b.share - 1) < 1e-9
+
+
+class _FakeEng:
+    def __init__(self):
+        self.max_time = "nie wołano"
+
+    def analyse(self, board, depth=18, multipv=1, moves=None, max_time=None, **kw):
+        self.max_time = max_time
+        return [S.engine_mod.Line("e2e4", 10, None, (400, 200, 400), ["e2e4"], depth)]
+
+
+def test_verify_time_limit():
+    import time
+    sr, root = _searcher()
+    sr.eng = _FakeEng()
+    sr.p.deadline = time.time() - 1000  # po deadline + 5 min
+    try:
+        sr._vanalyse(root.board, 20)
+        raise AssertionError("brak VerifyTimeout")
+    except S.VerifyTimeout:
+        pass
+    assert sr.eng.max_time == "nie wołano"  # silnik nie został nawet uruchomiony
+    sr.p.deadline = time.time() + 100
+    sr._vanalyse(root.board, 20)
+    assert 350 < sr.eng.max_time < 401  # limit = czas do deadline + 300 s
+
+
+def test_reverify_not_marked_when_interrupted():
+    import time
+    sr, root = _searcher(color="black")
+    n = _play(sr, root, "e4")
+    n.move_info = [{"uci": "e7e5", "cp": 0, "loss": 0.0, "p": 0.5, "best": True},
+                   {"uci": "c7c5", "cp": 0, "loss": 0.0, "p": 0.5, "best": False}]
+    sr.p.deadline = time.time() - 1000
+    try:
+        sr.reverify_opponent(n)
+        raise AssertionError("brak VerifyTimeout")
+    except S.VerifyTimeout:
+        pass
+    assert not n.reverified
+
+
+def test_reserve_grows_with_verify_depth():
+    import time
+    sr, _ = _searcher()
+    sr.p.depth = 20
+    total = 10000
+    now = time.time()
+    sr.t0, sr.p.deadline = now - (total - 1500), now + 1500   # zostało 1500 s z 10000
+    sr.p.verify_depth = 20   # rezerwa 1200 s: jeszcze szukamy
+    assert not sr._stop_expanding()
+    sr.p.verify_depth = 27   # rezerwa 1200 · 1,3^4 ≈ 3400 s: czas na weryfikację, szukanie kończy się
+    assert sr._stop_expanding()
+    sr.p.verify_depth = 40   # rezerwa ograniczona do 40% całości
+    sr.t0, sr.p.deadline = now - 5000, now + 5000            # zostało 50% - jeszcze szukamy
+    assert not sr._stop_expanding()
+
+
+# ------------------------------------------------------------------ 0.7: zabezpieczenia szukania
+
+def test_repetition_ends_branch():
+    sr, root = _searcher()
+    x = root
+    for san in ["Nf3", "Nf6", "Ng1", "Ng8"]:
+        x = _play(sr, x, san)
+    assert sr._is_repetition(x)          # pozycja startowa po 4 półruchach (te same figury)
+    assert not sr._is_repetition(x.parent)
+    assert sr.expand(x) == [] and x.terminal == "powtórzenie" and x.my_cp == 0
+
+
+def test_family_share_in_queue_key():
+    sr, root = _searcher(color="black")
+    sr.p.spread, sr.p.family_share, sr.analysed = 0.7, 0.5, 400
+    a = _play(sr, root, "e4", 0.9)
+    sr._assign_shares(root, [a])
+    root.used = a.used = 400
+    b = _play(sr, a, "c5")
+    sr._assign_shares(a, [b])
+    sr.fam_count[b.family] = 300                 # rodzina zużyła 75% przy limicie 50%
+    assert sr._qkey(b)[0] == 1                   # ustępuje pozycjom spoza rodziny
+    sr.fam_count[b.family] = 100
+    assert sr._qkey(b)[0] == 0
+
+
+def test_bpar_moves_to_likelier_path():
+    sr, root = _searcher(color="black")         # na ruchu przeciwnik
+    rare = _play(sr, root, "Nf3", 0.01)
+    main = _play(sr, root, "e4", 0.9)
+    sr._assign_shares(root, [rare, main])
+    x = _play(sr, rare, "e5")                    # 1.Nf3 e5
+    y = _play(sr, x, "e4", 0.5)                  # 1.Nf3 e5 2.e4
+    assert y.bpar is x
+    m1 = _play(sr, main, "e5")                   # 1.e4 e5
+    ex = sr._add_child(m1, m1.board.parse_san("Nf3"), 0.5, 1.0, 1.0, 0)   # transpozycja: 1.e4 e5 2.Nf3
+    assert ex is y and y.bpar is m1 and y.share < 0 and sr.counts["bpar_moved"] == 1
+
+
+class _Eng:
+    """Fałszywy silnik: oceny z tablicy (UCI -> cp z perspektywy strony na ruchu), głębokość
+    zmienia ocenę o `shift` cp."""
+
+    def __init__(self, cps, shallow_shift=0):
+        self.cps, self.shift, self.calls = cps, shallow_shift, []
+
+    def analyse(self, board, depth=18, multipv=1, moves=None, **kw):
+        self.calls.append((depth, multipv, tuple(m.uci() for m in moves) if moves else None))
+        legal = [m.uci() for m in board.legal_moves]
+        us = [m.uci() for m in moves] if moves else [u for u in legal if u in self.cps]
+        out = []
+        for u in us:
+            cp = self.cps[u] + (self.shift if depth < 18 else 0)
+            white = cp if board.turn == chess.WHITE else -cp
+            out.append(S.engine_mod.Line(u, white, None, (400, 200, 400), [u], depth))
+        out.sort(key=lambda l: -l.cp_for(board.turn))
+        return out[:multipv]
+
+
+def test_shallow_extras_shifted_to_full_depth():
+    sr, root = _searcher(color="black")          # przeciwnik = białe
+    sr.eng = _Eng({"e2e4": 30, "d2d4": 20, "a2a3": -100}, shallow_shift=50)
+    evals = {"e2e4": -30, "d2d4": -20}            # z perspektywy NASZEJ (czarne) na pełnej głębokości
+    sr._shallow_extras(root.board, 22, "e2e4", ["a2a3"], evals, {})
+    # płytko: e4 80, a3 -50 (białe) -> różnica 130 cp; po przesunięciu a3 = -30 + 130 = 100 dla nas
+    assert evals["a2a3"] == 100, evals
+    assert sr.eng.calls[-1][0] == 18 and set(sr.eng.calls[-1][2]) == {"a2a3", "e2e4"}
+
+
+def test_two_phase_keeps_promising_only():
+    sr, root = _searcher()
+    sr.p.my_candidates, sr.p.max_drop, sr.p.novelty_max_loss, sr.p.min_eval = 2, 50, 50, -50
+    cps = {"e2e4": 30, "d2d4": 25, "c2c4": 10, "g1f3": 0, "a2a3": -150, "h2h4": -200}
+    sr.eng = _Eng(cps)
+    lines = sr._two_phase(root.board, 22, 8)
+    full = sr.eng.calls[-1]
+    assert full[0] == 22 and set(full[2]) == {"e2e4", "d2d4", "c2c4", "g1f3"}, full
+    assert [l.move for l in lines][:2] == ["e2e4", "d2d4"]
+
+
+def test_fit_plan_to_time_left():
+    import time
+    sr, _ = _searcher()
+    sr.eng = type("E", (), {"_times": [10.0] * 9})()
+    sr.p.depth, sr.p.verify_depth = 20, 22                    # 10 s · 1,8² · 3 ≈ 97 s na wynik
+    sr.p.deadline = time.time() + 1000 - 300                 # zostało 1000 s (z 5 min zapasu)
+    nt, nh, nn, est = sr._fit_plan(20, 10, 10)
+    assert 90 < est < 100 and nt + nh + nn <= 12 and nt > nh > 0 and nn > 0, (nt, nh, nn, est)
+    sr.p.deadline = 0
+    assert sr._fit_plan(20, 10, 10)[:3] == (20, 10, 10)       # bez limitu czasu: bez zmian
+
+
+def test_engine_failure_keeps_results():
+    """Silnik padł w trakcie szukania: szukanie kończy się z wynikami (bez weryfikacji)."""
+    sr, _ = _searcher(color="black")
+    sr.p.budget, sr.p.spread = 50, 0.7
+    sr.nodes.clear()
+    sr.tt.clear()
+    n = {"k": 0}
+
+    def opp(node):
+        n["k"] += 1
+        if n["k"] > 5:
+            raise S.engine_mod.EngineFailure("test")
+        sr.analysed += 1
+        return [c for mv in list(node.board.legal_moves)[:2]
+                if (c := sr._add_child(node, mv, 0.5, 1.0, 1.0, 0)) is not None]
+
+    def mine(node):
+        sr.analysed += 1
+        return [c for mv in list(node.board.legal_moves)[:2]
+                if (c := sr._add_child(node, mv, 1.0, 1.0, 1.0, 0)) is not None]
+
+    sr._expand_opponent, sr._expand_mine = opp, mine
+    got = {}
+    sr.results = lambda verify, rarity=True: got.setdefault("verify", verify) or {}
+    sr.run()
+    assert sr.engine_error == "test" and got["verify"] is False
+
+
+def test_pop_reach_asymmetry():
+    sr, root = _searcher()                       # my = białe, na ruchu my
+    root.move_games = {"e2e4": 80, "f2f4": 20}
+    a = _play(sr, root, "f4")                    # nasz rzadki ruch (20% ludzi)
+    b = _play(sr, a, "d5", 0.5)
+    assert abs(sr.pop_reach(b) - 0.2 * 0.5) < 1e-9
+    root.move_games = {"e2e4": 5}
+    assert sr.pop_reach(b) is None               # za mało partii, żeby ocenić
+
+
+def test_merge_pgns_repertoire():
+    from chessprep import study
+    a = '[Event "a"]\n\n1. e4 e5 2. Nf3 { pułapka A } *'
+    b = '[Event "b"]\n\n1. e4 c5 2. Nf3 { B } *'
+    c = '[Event "c"]\n\n1. e4 e5 2. Bc4 *'
+    out = study.merge_pgns([a, b, c], "Rep")
+    assert len(out) == 1
+    g = chess.pgn.read_game(__import__("io").StringIO(out[0]))
+    e4 = g.variations[0]
+    assert e4.move.uci() == "e2e4" and len(g.variations) == 1
+    assert sorted(v.move.uci() for v in e4.variations) == ["c7c5", "e7e5"]
+    e5 = e4.variation(chess.Move.from_uci("e7e5"))
+    assert sorted(v.move.uci() for v in e5.variations) == ["f1c4", "g1f3"]
+    assert "pułapka A" in e5.variation(chess.Move.from_uci("g1f3")).comment
 
 
 if __name__ == "__main__":

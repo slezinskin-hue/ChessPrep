@@ -10,7 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import statistics
 import threading
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -70,24 +73,62 @@ class EvalCache:
         self.db.commit()
 
     def get(self, fen: str, root: str, multipv: int, depth: int) -> list[Line] | None:
-        with self._lock:
-            row = self.db.execute(
-                "SELECT lines FROM evals WHERE fen=? AND root=? AND multipv>=? AND depth>=?"
-                " ORDER BY depth DESC LIMIT 1", (fen, root, multipv, depth)).fetchone()
-        if not row:
-            return None
-        return [Line.from_dict(d) for d in json.loads(row[0])][:multipv]
+        try:
+            with self._lock:
+                row = self.db.execute(
+                    "SELECT lines FROM evals WHERE fen=? AND root=? AND multipv>=? AND depth>=?"
+                    " ORDER BY depth DESC LIMIT 1", (fen, root, multipv, depth)).fetchone()
+            if not row:
+                return None
+            return [Line.from_dict(d) for d in json.loads(row[0])][:multipv]
+        except (sqlite3.Error, ValueError, KeyError, TypeError):
+            return None  # uszkodzony wpis albo zablokowana baza - po prostu policzymy od nowa
 
     def put(self, fen: str, root: str, multipv: int, depth: int, lines: list[Line]) -> None:
-        with self._lock:
-            self.db.execute(
-                "INSERT OR REPLACE INTO evals VALUES (?,?,?,?,?)",
-                (fen, root, multipv, depth, json.dumps([l.as_dict() for l in lines])))
-            self.db.commit()
+        try:
+            with self._lock:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO evals VALUES (?,?,?,?,?)",
+                    (fen, root, multipv, depth, json.dumps([l.as_dict() for l in lines])))
+                self.db.commit()
+        except sqlite3.Error as exc:  # pełny dysk, zablokowany plik - pamięć ocen nie może przerwać szukania
+            print(f"[engine] Nie zapisano oceny w pamięci: {exc}")
 
 
 class EngineMissing(RuntimeError):
     pass
+
+
+class EngineFailure(RuntimeError):
+    """Silnik padł albo się zawiesił także po ponownym uruchomieniu."""
+
+
+class AnalysisStopped(RuntimeError):
+    """Analiza przerwana na żądanie (``Engine.stop`` – np. „Przerwij” w szukaniu)."""
+
+
+class _EngineHung(RuntimeError):
+    pass
+
+
+HANG_GRACE = 60.0          # s ponad limit czasu analizy, po których silnik uznajemy za zawieszony
+SAFETY_MIN = 120.0         # awaryjny limit czasu jednej analizy: co najmniej tyle sekund ...
+SAFETY_FACTOR = 20.0       # ... albo tyle × mediana ostatnich analiz
+SAFETY_START = 900.0       # zanim zbierze się pomiar
+
+
+class _AnyEvent:
+    """Kilka zdarzeń jak jedno (``is_set`` = którekolwiek ustawione)."""
+
+    def __init__(self, *events):
+        self.events = [e for e in events if e is not None]
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self.events)
+
+
+def any_event(*events) -> _AnyEvent:
+    return _AnyEvent(*events)
 
 
 def resolve_engine_path() -> str | None:
@@ -162,6 +203,18 @@ class Engine:
         self._engine: chess.engine.SimpleEngine | None = None
         self.cache = _cache_for(self.path)
         self.name = Path(self.path).stem if self.path else "brak silnika"
+        self.stop = None                 # obiekt z is_set(): przerwij bieżącą analizę (AnalysisStopped)
+        self.restarts = 0                # ile razy silnik uruchomiono ponownie po awarii
+        self.last_error: str | None = None
+        self.truncated = 0               # ile analiz skończył limit czasu (płycej niż żądano)
+        self._times: deque = deque(maxlen=60)   # czasy ostatnich analiz (do awaryjnego limitu)
+        self.busy_seconds = 0.0          # łączny czas pracy silnika (telemetria)
+        self.calls = 0
+        self.cache_hits = 0
+
+    def telemetry(self) -> dict:
+        return {"calls": self.calls, "cache_hits": self.cache_hits, "busy_s": round(self.busy_seconds),
+                "restarts": self.restarts, "truncated": self.truncated, "last_error": self.last_error}
 
     def _ensure(self) -> chess.engine.SimpleEngine:
         if self._engine is None:
@@ -182,22 +235,39 @@ class Engine:
 
     def close(self) -> None:
         with self._lock:
-            if self._engine is not None:
-                try:
-                    self._engine.quit()
-                except Exception:
-                    pass
-                self._engine = None
+            self._kill()
+
+    def _kill(self) -> None:
+        """Zamyka proces silnika (wywoływać pod ``_lock``). Przy zawieszonym silniku ``quit``
+        nie odpowie - wtedy zamykamy transport, co kończy proces."""
+        eng, self._engine = self._engine, None
+        if eng is None:
+            return
+        try:
+            eng.quit()
+        except Exception:  # noqa: BLE001 - zawieszony albo martwy proces
+            try:
+                eng.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def safety_time(self) -> float:
+        """Awaryjny limit czasu jednej analizy: zwykle nieosiągalny, chroni przed zawieszeniem."""
+        if len(self._times) < 5:
+            return SAFETY_START
+        return max(SAFETY_MIN, SAFETY_FACTOR * statistics.median(self._times))
 
     def analyse(self, board: chess.Board, depth: int = 18, multipv: int = 1,
                 moves: list[chess.Move] | None = None, use_cache: bool = True,
-                exact: bool = False) -> list[Line]:
+                exact: bool = False, max_time: float | None = None) -> list[Line]:
         """Najlepsze linie (posortowane od najlepszej dla strony na ruchu).
 
         ``moves`` ogranicza analizę do podanych ruchów (searchmoves).
         ``exact`` - wynik dokładnie z tej głębokości: bez głębszych zapisów z pamięci ocen
         i z wyczyszczoną tablicą transpozycji silnika (płytkie "pierwsze wrażenie",
         głębokość ukrycia). Inaczej płytka analiza widziałaby wyniki wcześniejszych, głębszych.
+        ``max_time`` (s) - twardy limit czasu analizy; gdy silnik nie zdąży, wynik ma mniejszą
+        głębokość (``Line.depth``) i trafia do pamięci ocen z tą głębokością, nie z żądaną.
         """
         if board.is_game_over(claim_draw=False):
             return []
@@ -210,12 +280,25 @@ class Engine:
         if use_cache:
             hit = self.cache.get(key, root, multipv, depth)
             if hit is not None:
+                self.cache_hits += 1
                 return hit
-        with self._lock:
-            eng = self._ensure()
-            infos = eng.analyse(board, chess.engine.Limit(depth=depth), multipv=multipv,
-                                root_moves=moves or None,
-                                game=object() if exact else None)  # nowa "partia" = ucinewgame
+        t_limit = max(0.05, max_time) if max_time else self.safety_time()
+        infos, cut = None, False
+        for attempt in (0, 1):
+            try:
+                infos, cut = self._run(board, depth, multipv, moves, exact, t_limit)
+                break
+            except AnalysisStopped:
+                raise
+            except (chess.engine.EngineError, chess.engine.EngineTerminatedError, TimeoutError,
+                    OSError, _EngineHung) as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                self.restarts += 1
+                print(f"[engine] Silnik nie odpowiada ({self.last_error}) - uruchamiam ponownie")
+                with self._lock:
+                    self._kill()
+                if attempt:
+                    raise EngineFailure(f"Silnik przestał działać: {self.last_error}") from exc
         if isinstance(infos, dict):
             infos = [infos]
         lines = []
@@ -237,8 +320,63 @@ class Engine:
         side = board.turn
         lines.sort(key=lambda l: -l.cp_for(side))
         if use_cache and lines:
-            self.cache.put(key, root, multipv, depth, lines)
+            # limit czasu skończył analizę wcześniej: zapis z osiągniętą, nie żądaną głębokością
+            reached = min(depth, min(l.depth for l in lines)) if cut else depth
+            self.cache.put(key, root, multipv, reached, lines)
         return lines
+
+    def _run(self, board: chess.Board, depth: int, multipv: int, moves, exact: bool,
+             t_limit: float) -> tuple[list, bool]:
+        """Jedna analiza pod nadzorem: wątek strażnika przerywa ją na żądanie (``self.stop``)
+        i zabija proces, gdy silnik nie skończy w ``t_limit + HANG_GRACE``. Zwraca (infos, czy
+        analizę skończył limit czasu)."""
+        stop = self.stop
+        with self._lock:
+            eng = self._ensure()
+            t0 = time.monotonic()
+            done = threading.Event()
+            flags = {"stopped": False, "hung": False}
+            with eng.analysis(board, chess.engine.Limit(depth=depth, time=t_limit), multipv=multipv,
+                              root_moves=moves or None,
+                              game=object() if exact else None) as an:  # nowa "partia" = ucinewgame
+
+                def watch():
+                    while not done.wait(0.25):
+                        if stop is not None and not flags["stopped"] and stop.is_set():
+                            flags["stopped"] = True
+                            try:
+                                an.stop()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if time.monotonic() - t0 > t_limit + HANG_GRACE:
+                            flags["hung"] = True
+                            try:
+                                eng.close()  # kończy proces; wait() niżej dostaje wyjątek
+                            except Exception:  # noqa: BLE001
+                                pass
+                            return
+
+                threading.Thread(target=watch, daemon=True).start()
+                try:
+                    an.wait()
+                    infos = an.multipv
+                except Exception:
+                    if flags["hung"]:
+                        raise _EngineHung(f"brak odpowiedzi przez {t_limit + HANG_GRACE:.0f} s") from None
+                    raise
+                finally:
+                    done.set()
+            elapsed = time.monotonic() - t0
+        self.calls += 1
+        self.busy_seconds += elapsed
+        if flags["stopped"]:
+            raise AnalysisStopped()
+        cut = elapsed >= 0.97 * t_limit
+        if cut:
+            self.truncated += 1
+        else:
+            self._times.append(elapsed)
+        return infos, cut
 
     def eval_moves(self, board: chess.Board, moves: list[chess.Move], depth: int) -> dict[str, Line]:
         """Ocena konkretnych ruchów (każdy osobno, żeby wynik był dokładny)."""
@@ -271,6 +409,28 @@ def shallow() -> Engine:
             _shallow.close()
         _shallow = Engine(main.path, threads=1, hash_mb=16)
     return _shallow
+
+
+_live: Engine | None = None
+LIVE_TIME = 3.0  # s: analiza na żywo w trakcie szukania (żeby nie zabierała mocy szukaniu)
+
+
+def live() -> Engine:
+    """Osobny lekki proces silnika (2 wątki, 64 MB) do analizy na żywo w oknie, gdy trwa
+    szukanie: nie czeka na długie analizy szukania i ich nie blokuje."""
+    global _live
+    main = shared()
+    if _live is None or _live.path != main.path:
+        if _live is not None:
+            _live.close()
+        _live = Engine(main.path, threads=2, hash_mb=64)
+    return _live
+
+
+def close_all() -> None:
+    for e in (_shared, _shallow, _live):
+        if e is not None:
+            e.close()
 
 
 def set_engine(path: str) -> str:

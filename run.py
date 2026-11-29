@@ -48,9 +48,7 @@ def main() -> None:
     webview.start()
     server.should_exit = True
     from chessprep import engine
-    engine.shared().close()
-    if engine._shallow is not None:
-        engine._shallow.close()
+    engine.close_all()
 
 
 if __name__ == "__main__":
