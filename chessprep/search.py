@@ -78,6 +78,9 @@ FAIR_FROM = 100        # od tylu przeanalizowanych pozycji działa rozdział bud
 OVERUSE = 1.05         # tyle razy przydziału wolno poddrzewu zużyć, zanim ustąpi innym
 REBALANCE_EVERY = 20   # co tyle rozwinięć kolejka jest budowana od nowa (przydziały się zmieniają)
 TWO_PHASE_MARGIN = 40  # cp zapasu przy płytkim przeglądzie nowinek (ocena może się zmienić z głębokością)
+MAIN_LINE_COST = 30    # cp: linia główna = nasze ruchy oddają łącznie najwyżej tyle względem najlepszych
+MAIN_OPP_LOSS = 0.03   # ... a ruchy przeciwnika na drodze tracą najwyżej tyle szansy (praktycznie najlepsze)
+NARROW_GOOD = 2        # „wąski” moment: najwyżej tyle dobrych ruchów (policzonych dokładnie)
 POP_MIN_GAMES = 20     # tyle partii w naszej pozycji, żeby ocenić, jak często ludzie grają nasz ruch
 MAX_NODES = 300_000    # twardy limit wielkości drzewa (pamięć: ok. 8 KB na węzeł)
 MAX_ERRORS = 5         # tyle błędów z rzędu przy rozwijaniu pozycji (poza silnikiem) kończy szukanie
@@ -154,7 +157,7 @@ class Node:
                  "ply", "creach", "parents", "edge_p", "ev", "refuted", "reverified", "hidden_depth",
                  "calibrated", "err_raw", "family", "opp_games", "src_games", "maia_p", "games_total",
                  "edge_cp", "err_model", "err_games", "hidden_checked", "hidden_max",
-                 "lichess_skipped", "cal_ver", "share", "used", "w", "bpar")
+                 "lichess_skipped", "cal_ver", "share", "used", "w", "bpar", "n_good", "good_exact")
 
     _ids = itertools.count()
 
@@ -214,6 +217,8 @@ class Node:
         self.used = 0                                  # pozycje przeanalizowane w poddrzewie
         self.w = 1.0                                   # waga wśród rodzeństwa przy podziale budżetu
         self.bpar = parent                             # rodzic budżetowy: niezmienny (parent bywa przepinany)
+        self.n_good = 0                                # (węzeł przeciwnika) liczba dobrych ruchów
+        self.good_exact = False                        # ... policzona dokładnie (pozostałe to błędy)
 
     def path(self) -> list["Node"]:
         out, p = [], self
@@ -892,6 +897,15 @@ class Searcher:
         node.error = error
         node.p_good = max(1e-6, sum(d["p"] for d in good))
         node.only_move = len(good) == 1 and others_bad
+        # ile dobrych ruchów ma przeciwnik; dokładnie, gdy reszta nieocenionych to na pewno błędy
+        # Dokładnie wiadomo też, gdy k-ty najlepszy ruch silnika (płytki przegląd MultiPV) jest już
+        # błędem - wszystkie nieocenione ruchy są od niego gorsze - albo gdy oceniono wszystkie ruchy.
+        exact = bool(others_bad) or len(info) >= b.legal_moves.count()
+        top = [l.move for l in (node.lines or [])]
+        if not exact and len(top) >= 3:
+            lossu = {d["uci"]: d["loss"] for d in info}
+            exact = lossu.get(top[-1], 0.0) >= MISTAKE
+        node.n_good, node.good_exact = len(good), exact
         for d in info:  # p krawędzi do dzieci po kalibracji
             if d["uci"] in node.children:
                 node.edge_p[d["uci"]] = d["p"]
@@ -906,8 +920,10 @@ class Searcher:
             return
         if node.error < p.hard_error:
             return
-        # przy kilku dobrych ruchach "trudny wybór" dopiero, gdy myli się większość ludzi
-        if not node.only_move and node.error < max(0.5, p.hard_error):
+        # przy kilku dobrych ruchach "trudny wybór" dopiero, gdy myli się większość ludzi;
+        # wyjątek: "wąski" moment - najwyżej NARROW_GOOD dobrych ruchów, reszta to na pewno błędy
+        narrow = node.good_exact and node.n_good <= NARROW_GOOD
+        if not node.only_move and not narrow and node.error < max(0.5, p.hard_error):
             return
         legal = b.legal_moves.count()
         reasons_obvious = []
@@ -930,8 +946,9 @@ class Searcher:
             return
         bad_sorted = sorted(bad, key=lambda d: -d["p"])
         node.moment = {
-            "type": "only" if node.only_move else "hard",
+            "type": "only" if node.only_move else "narrow" if narrow else "hard",
             "error": round(node.error, 4),
+            "n_good": node.n_good, "good_exact": node.good_exact, "legal": legal,
             "good": [{"san": d["san"], "uci": d["uci"], "p": d["p"], "cp": d["cp"]} for d in good],
             "bad": [{"san": d["san"], "uci": d["uci"], "p": d["p"], "cp": d["cp"], "pv": d.get("pv")}
                     for d in bad_sorted[:3]],
@@ -1126,6 +1143,63 @@ class Searcher:
             if par.board.turn == self.side and par.best_cp is not None and cp is not None:
                 c += max(0, par.best_cp - cp)
         return c
+
+    @staticmethod
+    def _is_narrow(x: Node) -> bool:
+        """Decyzja przeciwnika z 1-2 dobrymi ruchami (policzonymi dokładnie), niewymuszona."""
+        if not x.expanded or not x.move_info or not x.good_exact or x.n_good > NARROW_GOOD or x.refuted:
+            return False
+        legal = x.board.legal_moves.count()
+        if legal == 1 or (x.board.is_check() and legal <= 3):
+            return False
+        # samo odbicie figury to żadna dokładność
+        good = [d["uci"] for d in x.move_info if d["loss"] < MISTAKE]
+        return not (len(good) == 1 and _is_recapture(x.board, chess.Move.from_uci(good[0]), x.move))
+
+    def _narrow_moment(self, x: Node) -> dict:
+        """Opis wąskiej decyzji (jak trudny moment) dla linii głównych z serią dokładnych ruchów."""
+        good = [d for d in x.move_info if d["loss"] < MISTAKE]
+        bad = sorted((d for d in x.move_info if d["loss"] >= MISTAKE), key=lambda d: -d["p"])
+        return {"type": "only" if x.n_good == 1 else "narrow", "error": round(x.error, 4),
+                "n_good": x.n_good, "good_exact": True, "legal": x.board.legal_moves.count(),
+                "easy": True,
+                "good": [{"san": d["san"], "uci": d["uci"], "p": d["p"], "cp": d["cp"]} for d in good],
+                "bad": [{"san": d["san"], "uci": d["uci"], "p": d["p"], "cp": d["cp"], "pv": d.get("pv")}
+                        for d in bad[:3]],
+                "hidden": x.hidden, "hidden_depth": x.hidden_depth, "hidden_max": x.hidden_max,
+                "calibrated": x.calibrated, "games": x.games_total, "confidence": self.confidence(x)}
+
+    def precision(self, n: Node) -> dict:
+        """Jak dokładnie musi grać przeciwnik na drodze do pozycji.
+
+        * ``main`` - linia główna: nasze ruchy łącznie najwyżej MAIN_LINE_COST cp gorsze od
+          najlepszych, a ruchy przeciwnika praktycznie najlepsze (strata ≤ MAIN_OPP_LOSS) - wariant
+          poprawny komputerowo, do którego dochodzi się bez niczyjego błędu,
+        * ``only`` / ``narrow`` - ile decyzji przeciwnika miało 1 / ≤ NARROW_GOOD dobrych ruchów
+          (policzonych dokładnie; ruchy wymuszone - jedyny legalny, ucieczka z szacha - się nie liczą),
+        * ``streak`` - najdłuższa seria kolejnych takich decyzji przeciwnika,
+        * ``exact_p`` - szansa, że przeciwnik znajdzie wszystkie dobre ruchy na drodze (Π p dobrych)."""
+        main = self.cost(n) <= MAIN_LINE_COST
+        only = narrow = streak = run = 0
+        exact_p = 1.0
+        path = n.path()
+        # decyzje przeciwnika: na drodze (z ruchem, który zagrał) i sama pozycja końcowa
+        steps = [(x.parent, x.move.uci()) for x in path[1:]] + [(n, None)]
+        for par, u in steps:
+            if par.board.turn == self.side or not par.move_info:
+                continue
+            d = next((d for d in par.move_info if d["uci"] == u), None) if u else None
+            if d is not None and d["loss"] > MAIN_OPP_LOSS:
+                main = False
+            exact_p *= max(0.0, par.p_good)
+            if self._is_narrow(par):
+                narrow += 1
+                only += par.n_good == 1
+                run += 1
+                streak = max(streak, run)
+            else:
+                run = 0
+        return {"main": main, "only": only, "narrow": narrow, "streak": streak, "exact_p": exact_p}
 
     def line_net(self, n: Node) -> dict | None:
         """Czy opłaca się pierwsze odejście od najlepszego ruchu silnika na drodze do pozycji:
@@ -1513,19 +1587,31 @@ class Searcher:
         """
         cands = []
         for n in self.nodes.values():
-            if n.moment is None or n.refuted or n.verified is False or not self._alive(n):
+            if n.refuted or n.verified is False or not self._alive(n):
                 continue
-            moments = [x for x in n.path() if x.moment is not None and not x.refuted]
+            if n.moment is not None:
+                moments = [x for x in n.path() if x.moment is not None and not x.refuted]
+            elif (n.board.turn != self.side and n.expanded and self._is_narrow(n)):
+                # linia główna z serią dokładnych ruchów, nawet gdy ruchy nie są "trudne" wg modelu
+                prec = self.precision(n)
+                if not (prec["main"] and prec["narrow"] >= 2):
+                    continue
+                moments = [x for x in n.path() if (x.moment is not None and not x.refuted) or self._is_narrow(x)]
+            else:
+                continue
             if not moments:
                 continue
             survive = 1.0
             for x in moments:
-                survive *= max(0.0, 1 - x.moment["error"])
-            exp_err = sum(x.reach * x.moment["error"] * (1.15 if x.moment["type"] == "only" else 1.0)
-                          for x in moments)
-            score = exp_err * (1 + 0.1 * (len(moments) - 1))
+                survive *= max(0.0, 1 - x.error)
+            exp_err = sum(x.reach * x.error * (1.15 if x.only_move else 1.0) for x in moments)
+            prec = self.precision(n)
+            # linia główna (poprawna komputerowo z obu stron) z serią dokładnych ruchów: przeciwnik
+            # nie może jej uniknąć "dobrą grą", więc liczy się bardziej
+            bonus = 1.0 + (0.25 + 0.1 * prec["streak"] if prec["main"] else 0.0)
+            score = exp_err * (1 + 0.1 * (len(moments) - 1)) * bonus
             cands.append({"node": n, "moments": moments, "survive": survive, "score": score,
-                          "exp_errors": exp_err, "entry_reach": moments[0].reach})
+                          "exp_errors": exp_err, "entry_reach": moments[0].reach, **prec})
         # usuń linie będące prefiksem innej linii z większą liczbą momentów
         ids_with_ext = set()
         for c in cands:
@@ -1784,7 +1870,7 @@ class Searcher:
             n = h["node"]
             moments = []
             for x in h["moments"]:
-                moments.append({**x.moment, "ply": x.ply, "fen": x.board.fen(),
+                moments.append({**(x.moment or self._narrow_moment(x)), "ply": x.ply, "fen": x.board.fen(),
                                 "reach": round(x.reach, 5), **self._path_json(x)})
             hard_list.append({"node": n.id, "fen": n.board.fen(), **self._path_json(n),
                               "moments": moments, "survive": round(h["survive"], 4),
@@ -1792,7 +1878,9 @@ class Searcher:
                               "exp_errors": round(h["exp_errors"], 4),
                               "score": round(h["score"], 5), "verified": n.verified,
                               "reverified": all(x.reverified for x in n.path() if x.moment is not None),
-                              "cost": self.cost(n),
+                              "cost": self.cost(n), "main": h["main"], "only_moves": h["only"],
+                              "narrow_moves": h["narrow"], "streak": h["streak"],
+                              "exact_p": round(h["exact_p"], 4),
                               "local_games": n.local_games, "lichess_games": n.lichess_games})
         nov_list = []
         for n in novelties:

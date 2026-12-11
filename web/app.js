@@ -761,7 +761,8 @@ function plural(n, one, few, many) {
 const FILTERS = {
   traps: [["all", "wszystkie"], ["main", "bez rzadkiego dojścia"], ["star", "★ moje"], ["verified", "zweryfikowane"],
     ["hidden", "ukryte"], ["sure", "pewne (z partii albo ukryte)"], ["games", "z partiami w bazach"], ["opp", "przeciwnik tu był"]],
-  hard: [["all", "wszystkie"], ["star", "★ moje"], ["verified", "zweryfikowane"]],
+  hard: [["all", "wszystkie"], ["main", "linie główne (poprawne komputerowo)"], ["exact", "≥ 2 dokładne ruchy (1–2 dobre)"],
+    ["star", "★ moje"], ["verified", "zweryfikowane"]],
   nov: [["all", "wszystkie"], ["novelty", "tylko N/TN (bez rzadkich wariantów)"], ["star", "★ moje"],
     ["verified", "zweryfikowane"], ["tn", "TN (nigdy nie grane)"]],
 };
@@ -806,7 +807,8 @@ function keepFn(kind, f = resFilter(kind)) {
     if (f === "hidden") return !!it.hidden;
     if (f === "sure") return it.confidence ? it.confidence === "games" || it.confidence === "hidden" : !!it.hidden || (it.games_total || 0) >= 30;
     if (f === "tn") return it.games === 0;
-    if (f === "main") return !it.rare;
+    if (f === "main") return kind === "hard" ? !!it.main : !it.rare;
+    if (f === "exact") return (it.narrow_moves || 0) >= 2;
     if (f === "games") return !!(it.local_games || it.lichess_games);
     if (f === "opp") return !!(it.opponent && it.opponent.reached);
     if (f === "novelty") return !it.rare_only;
@@ -1170,18 +1172,22 @@ function renderHard(res) {
     const moments = h.moments.map((m, j) => {
       const good = m.good.map((g) => `<b class="goodmv">${mvNo(m.fen, g.san)}!</b> <small>(znajduje ${pctStr(g.p)})</small>`).join(" lub ");
       const bad = m.bad.slice(0, 2).map((b, k) => `${mvNo(m.fen, b.san)} <small>${pctStr(b.p)} → ${ev(b)}</small> <small>${refHtml(m.fen, b, k, j)}</small>`).join("; ");
-      const kind = m.type === "only" ? '<span class="tag">jedyny ruch</span>' : '<span class="tag soft">trudny wybór</span>';
+      const kind = m.type === "only" ? '<span class="tag">jedyny ruch</span>'
+        : m.type === "narrow" ? `<span class="tag" title="Tylko ${m.n_good} dobre ruchy${m.legal ? ` z ${m.legal} legalnych` : ""} – każdy inny to błąd">${m.n_good} dobre ruchy</span>`
+        : '<span class="tag soft">trudny wybór</span>';
+      const easyTag = m.easy ? '<span class="tag soft" title="Dobry ruch jest tu dla ludzi naturalny (mało błędów), ale innych dobrych nie ma – element serii dokładnych ruchów">naturalny</span>' : "";
       return `<li data-sub="${j}" class="moment" title="Pokaż tę pozycję">
-        ${kind} ${hiddenTag(m)} ${m.calibrated ? `<span class="tag soft" title="Błąd w dużej części z modelu, skalibrowany na prawdziwych partiach">${m.games ? "mało partii" : "bez partii"}</span>` : ""}
+        ${kind} ${easyTag} ${hiddenTag(m)} ${m.calibrated ? `<span class="tag soft" title="Błąd w dużej części z modelu, skalibrowany na prawdziwych partiach">${m.games ? "mało partii" : "bez partii"}</span>` : ""}
         ${good} – myli się <b>${pctStr(m.error)}</b>${bad ? `, np. ${bad}` : ""}</li>`;
     }).join("");
     return `<div class="hline ${mark("hard", h).star ? "starred" : ""}" data-i="${i}">
       <div class="trap-head"><span class="num">#${num}</span><span class="line">${lineHtml(rootFen, h.line, dim)}</span>${markHtml("hard", h)}</div>
       ${noteHtml("hard", h)}
-      <div class="muted small">${oppName} muszą znaleźć ${h.moments.length} ${h.moments.length === 1 ? "trudny ruch" : "trudne ruchy"}:</div>
+      <div class="muted small">${h.main ? '<span class="tag ok" title="Wariant poprawny komputerowo z obu stron: Twoje ruchy praktycznie najlepsze, ruchy przeciwnika też – dochodzi się tu bez niczyjego błędu, a przeciwnik musi dalej grać dokładnie">linia główna</span> ' : ""}${h.narrow_moves >= 2 ? `<span class="tag" title="Ruchy przeciwnika w tej linii, w których miał tylko 1–2 dobre ruchy (jedynych: ${h.only_moves || 0}, najdłuższa seria z rzędu: ${h.streak || 0})">${h.narrow_moves} dokładne ruchy</span> ` : ""}${oppName} muszą znaleźć ${h.moments.length} ${h.moments.length === 1 ? "trudny ruch" : "trudne ruchy"}:</div>
       <ol class="moments">${moments}</ol>
       <div class="trap-meta">
         <span title="Szansa, że typowy gracz znajdzie wszystkie trudne ruchy">przejdzie bez błędu <b>${pctStr(h.survive)}</b></span>
+        ${h.exact_p != null ? `<span title="Szansa, że przeciwnik zagra dobrze KAŻDY swój ruch na drodze do końca linii (nie tylko w trudnych momentach)">cała linia bez błędu <b>${pctStr(h.exact_p)}</b></span>` : ""}
         <span title="Szansa, że przeciwnik dojdzie do pierwszego trudnego momentu">dojście <b>${reachStr(h.entry_reach)}</b></span>
         ${h.exp_errors != null ? `<span title="Oczekiwana liczba błędów przeciwnika w tej linii na 100 partii od pozycji startowej (uwzględnia szansę dojścia do każdego momentu)">≈ <b>${(h.exp_errors * 100).toFixed(1)}</b> błędów / 100 partii</span>` : ""}
         ${h.cost >= 10 ? `<span class="costtxt" title="Ile oceny oddajesz swoimi ruchami w tej linii">koszt <b>−${(h.cost / 100).toFixed(2)}</b></span>` : ""}

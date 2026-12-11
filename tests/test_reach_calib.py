@@ -496,6 +496,49 @@ def test_merge_pgns_repertoire():
     assert "pułapka A" in e5.variation(chess.Move.from_uci("g1f3")).comment
 
 
+# ------------------------------------------------------------------ dokładne linie
+
+def _opp_info(node, good, bad, exact=True):
+    """Ustaw węzłowi przeciwnika ruchy: good/bad = [(uci, p, loss)]."""
+    node.move_info = [{"uci": u, "p": p, "loss": loss, "cp": 0, "maia": p, "san": u, "best": i == 0}
+                      for i, (u, p, loss) in enumerate(good + bad)]
+    node.n_good, node.good_exact = len(good), exact
+    node.p_good = sum(p for _, p, _ in good)
+    node.expanded = True
+
+
+def test_precision_main_line_with_streak():
+    sr, root = _searcher(color="black")          # przeciwnik = białe, na ruchu
+    _opp_info(root, [("e2e4", 0.6, 0.0)], [("f2f3", 0.4, 0.3)])          # jedyny ruch
+    a = _play(sr, root, "e4", 0.6)
+    a.best_cp = 0
+    a.edge_cp = {"e7e5": 0}
+    b = _play(sr, a, "e5")
+    _opp_info(b, [("g1f3", 0.5, 0.0), ("b1c3", 0.2, 0.01)], [("d1h5", 0.3, 0.2)])  # 2 dobre
+    c = _play(sr, b, "Nf3", 0.5)
+    pr = sr.precision(c)
+    assert pr["main"] and pr["only"] == 1 and pr["narrow"] == 2 and pr["streak"] == 2, pr
+    assert abs(pr["exact_p"] - 0.6 * 0.7) < 1e-9
+    # nasz ruch dużo gorszy od najlepszego - to już nie linia główna
+    a.edge_cp = {"e7e5": -80}
+    assert not sr.precision(c)["main"]
+
+
+def test_narrow_moment_with_few_good_moves():
+    sr, root = _searcher(color="black")
+    sr.p.hard_error, sr.p.obvious_p = 0.25, 0.5
+    root.error, root.only_move = 0.35, False     # 35% błędów: za mało na "trudny wybór" (50%)
+    root.n_good, root.good_exact = 2, True
+    good = [{"uci": "e2e4", "san": "e4", "p": 0.4, "cp": 0, "maia": 0.3},
+            {"uci": "d2d4", "san": "d4", "p": 0.25, "cp": 0, "maia": 0.2}]
+    bad = [{"uci": "f2f3", "san": "f3", "p": 0.35, "cp": 200, "maia": 0.35}]
+    sr._classify_moment(root, good, bad)
+    assert root.moment and root.moment["type"] == "narrow" and root.moment["n_good"] == 2
+    root.good_exact, root.moment = False, None   # nie wiadomo, czy reszta ruchów to błędy
+    sr._classify_moment(root, good, bad)
+    assert root.moment is None or root.moment["type"] != "narrow"
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):
