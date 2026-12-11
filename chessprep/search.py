@@ -135,6 +135,7 @@ class SearchParams:
     min_reach: float = 0.002        # pułapki z mniejszą szansą dojścia idą na koniec ("rzadkie")
     family_quota: int = 4           # tyle wyników z jednej rodziny, zanim pokażemy kolejne z niej
     family_share: float = 0.5       # maks. udział jednej rodziny wariantów w budżecie
+    precision_boost: float = 1.5    # premia (przydział i priorytet) za dokładne ruchy przeciwnika w linii głównej (1 = bez)
     spread: float = 0.7             # rozdział budżetu na rozgałęzienia: udział ~ p^spread (0 = wyłączony)
     # tryb "do godziny"
     deadline: float = 0.0           # znacznik czasu (s) końca szukania; 0 = liczba pozycji
@@ -548,6 +549,8 @@ class Searcher:
         before = self.analysed
         out = self._expand_mine(node) if b.turn == self.side else self._expand_opponent(node)
         self._assign_shares(node, out)
+        if b.turn != self.side:
+            self._precision_boost(node, out)
         spent = self.analysed - before
         if spent:
             x = node
@@ -1143,6 +1146,22 @@ class Searcher:
             if par.board.turn == self.side and par.best_cp is not None and cp is not None:
                 c += max(0, par.best_cp - cp)
         return c
+
+    def _precision_boost(self, node: Node, kids: list[Node]) -> None:
+        """Kierowanie szukania w linie główne, w których przeciwnik musi grać dokładnie: gdy ta
+        pozycja przeciwnika ma 1-2 dobre ruchy, a droga do niej jest poprawna komputerowo (nasz
+        koszt ≤ MAIN_LINE_COST), jej poddrzewo dostaje większy przydział budżetu (waga ``w``
+        u rodzica - działa od najbliższego ``_reshare``), a dzieci wyższy priorytet. Premie się
+        kumulują: każdy kolejny dokładny ruch w linii pcha szukanie dalej w głąb."""
+        k = self.p.precision_boost
+        if k <= 1 or not self._is_narrow(node) or self.cost(node) > MAIN_LINE_COST:
+            return
+        node.w *= k
+        for c in kids:
+            if c.bpar is node:
+                c.creach = min(1.0, c.creach * k)
+                c.prio = self._prio(c.creach, c.reach)
+        self.counts["precision_boost"] += 1
 
     @staticmethod
     def _is_narrow(x: Node) -> bool:

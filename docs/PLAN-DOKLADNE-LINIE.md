@@ -13,9 +13,18 @@
   `exact_p` (szansa, że przeciwnik zagra dobrze każdy ruch). Linie główne z ≥ 2 dokładnymi ruchami
   trafiają do „Trudnych linii” nawet wtedy, gdy model uważa te ruchy za naturalne, a w rankingu
   dostają premię. Filtry: „linie główne”, „≥ 2 dokładne ruchy”.
+* ✓ **Kierowanie szukania** (`precision_boost`, domyślnie 1,5): pozycja przeciwnika z 1–2
+  dobrymi ruchami na drodze poprawnej komputerowo mnoży wagę swojego poddrzewa w przydziale budżetu
+  (od najbliższego `_reshare`) i dojście warunkowe dzieci (priorytet). Premie się kumulują, więc
+  każdy kolejny dokładny ruch pcha szukanie dalej w głąb. Ustawienie „Premia za dokładne ruchy
+  przeciwnika” (1 = wyłączone).
+  Pomiar (gambit Evansa, 1600–2200, 800 pozycji, gł. 14): premia 1,0 / 1,5 / 2,0 dała te same
+  5 linii głównych z ≥ 2 dokładnymi ruchami, średni półruch rozwiniętych pozycji 9,1 / 9,3 / 9,4,
+  pułapek 75 / 72 / 70. Efekt na razie mały: w liniach głównych dojście warunkowe jest już bliskie 1
+  (premia priorytetu ograniczona do 1), a waga w przydziale działa dopiero, gdy rodzeństwo
+  przekracza przydział. Do sprawdzenia na długim szukaniu; ewentualnie mocniejsza premia
+  przydziału albo osobna kolejka „pogłębiania” najlepszych linii głównych.
 * **Dalej:**
-  * Kierowanie szukania w takie linie: wyższy priorytet dzieci wąskich pozycji na drodze bez
-    kosztu, żeby szukanie szło w głąb linii głównych z dokładnymi ruchami (M).
   * Tańsze liczenie `n_good`: MultiPV 4–5 w płytkim przeglądzie tylko w pozycjach przeciwnika,
     gdy MultiPV 3 nie rozstrzyga (S).
   * Ocena trudności znalezienia dobrego ruchu nie tylko z Mai, ale też z „ukrycia” (głębokość,

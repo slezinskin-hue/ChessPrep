@@ -539,6 +539,26 @@ def test_narrow_moment_with_few_good_moves():
     assert root.moment is None or root.moment["type"] != "narrow"
 
 
+def test_precision_boost_steers_search():
+    sr, root = _searcher(color="black")          # przeciwnik = białe
+    sr.p.precision_boost = 1.5
+    _opp_info(root, [("e2e4", 0.5, 0.0), ("d2d4", 0.2, 0.01)], [("f2f3", 0.3, 0.3)])   # 2 dobre ruchy
+    a, b = _play(sr, root, "e4", 0.5), _play(sr, root, "d4", 0.2)
+    a.creach, b.creach = 0.5, 0.2
+    a.prio = sr._prio(a.creach, a.reach)
+    w0, p0 = root.w, a.prio
+    sr._precision_boost(root, [a, b])
+    assert root.w == w0 * 1.5 and a.creach == 0.75 and a.prio > p0 and sr.counts["precision_boost"] == 1
+    sr.p.precision_boost = 1.0                   # wyłączone
+    sr._precision_boost(root, [a, b])
+    assert root.w == w0 * 1.5
+    c = _play(sr, a, "e5")
+    _opp_info(c, [("g1f3", 0.9, 0.0)] + [(u, 0.01, 0.0) for u in ("b1c3", "f1c4")], [])   # 3 dobre - nie
+    sr.p.precision_boost = 1.5
+    sr._precision_boost(c, [])
+    assert c.w == 1.0
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):
