@@ -2,6 +2,15 @@
 
 ## [Niewydane]
 
+### Dokładne linie (gałąź `dokladne-linie`)
+- Liczba dobrych ruchów przeciwnika liczona dokładnie także wtedy, gdy trzeci najlepszy ruch
+  silnika jest już błędem; nowy trudny moment „1–2 dobre ruchy”.
+- Trudne linie: znaczek „linia główna” (poprawna komputerowo z obu stron), liczba dokładnych i
+  jedynych ruchów przeciwnika, „cała linia bez błędu”; filtry „linie główne” i „≥ 2 dokładne ruchy”.
+- Szukanie kierowane w takie linie: premia w przydziale i kolejce oraz końcowe pogłębianie
+  (domyślnie 15% budżetu). Na gambicie Evansa (800 pozycji): 5 → 12 linii głównych z ≥ 2
+  dokładnymi ruchami, 1 → 7 z ≥ 3.
+
 Zmiany na podstawie przeglądu szukania 6d10b954f7 (27.11.2026) i analizy szukania 7d28e7b5fa.
 
 ### Poprawki

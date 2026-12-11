@@ -24,6 +24,12 @@
   (premia priorytetu ograniczona do 1), a waga w przydziale działa dopiero, gdy rodzeństwo
   przekracza przydział. Do sprawdzenia na długim szukaniu; ewentualnie mocniejsza premia
   przydziału albo osobna kolejka „pogłębiania” najlepszych linii głównych.
+* ✓ **Etap pogłębiania** (`precision_share`, domyślnie 15% budżetu pozycji albo czasu): po
+  zwykłym szukaniu program rozwija w głąb otwarte pozycje linii głównych, w których przeciwnik miał
+  już dokładny ruch (najpierw najwięcej dokładnych ruchów, potem najmniejsza szansa przejścia bez
+  błędu). Gdy takich linii nie ma, budżet wraca do zwykłego szukania. Pomiar (ten sam gambit
+  Evansa, 800 pozycji): linie główne z ≥ 2 dokładnymi ruchami 5 → **12** (15%) → 14 (30%), z ≥ 3
+  dokładnymi 1 → **7** → 7; pułapek 78 → 74 → 78, nowinek bez zmian (50).
 * **Dalej:**
   * Tańsze liczenie `n_good`: MultiPV 4–5 w płytkim przeglądzie tylko w pozycjach przeciwnika,
     gdy MultiPV 3 nie rozstrzyga (S).

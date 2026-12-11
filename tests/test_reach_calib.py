@@ -559,6 +559,24 @@ def test_precision_boost_steers_search():
     assert c.w == 1.0
 
 
+def test_deepening_phase_split_and_candidates():
+    sr, root = _searcher(color="black")
+    sr.p.budget, sr.p.precision_share = 200, 0.15
+    sr.analysed = 169
+    assert not sr._main_phase_over()
+    sr.analysed = 170
+    assert sr._main_phase_over()                 # 85% budżetu na zwykłe szukanie
+    sr.p.precision_share = 0
+    assert not sr._main_phase_over()
+    _opp_info(root, [("e2e4", 0.6, 0.0)], [("f2f3", 0.4, 0.3)])          # dokładny ruch
+    a = _play(sr, root, "e4", 0.6)
+    a.best_cp, a.edge_cp = 0, {"e7e5": 0}
+    b = _play(sr, a, "e5")
+    assert sr._deep_candidate(b) is not None     # otwarta pozycja na linii głównej po dokładnym ruchu
+    a.edge_cp = {"e7e5": -90}
+    assert sr._deep_candidate(b) is None         # nasz ruch zbyt kosztowny - nie linia główna
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

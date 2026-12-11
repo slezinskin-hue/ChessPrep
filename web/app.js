@@ -305,6 +305,7 @@ function searchParams() {
     family_share: +$("#p-fam-share").value / 100,
     spread: Math.max(0, Math.min(1, +$("#p-spread").value || 0)),
     precision_boost: Math.max(1, Math.min(3, +$("#p-prec-boost").value || 1)),
+    precision_share: Math.max(0, Math.min(60, +$("#p-prec-share").value || 0)) / 100,
     // droga od początku partii do tej pozycji (zapisywana razem z wynikami)
     pre_fen: state.startFen,
     pre_moves: state.moves.slice(0, state.cursor).map((m) => m.uci),
@@ -348,6 +349,7 @@ function applyParams(p) {
   if (p.family_share !== undefined) set("#p-fam-share", Math.round(p.family_share * 100));
   if (p.spread !== undefined) set("#p-spread", p.spread);
   if (p.precision_boost !== undefined) set("#p-prec-boost", p.precision_boost);
+  if (p.precision_share !== undefined) set("#p-prec-share", Math.round(p.precision_share * 100));
   if (p.opponent !== undefined && [...$("#p-opponent").options].some((o) => o.value === p.opponent)) set("#p-opponent", p.opponent);
   state.orientation = p.color;
 }

@@ -135,6 +135,7 @@ class SearchParams:
     min_reach: float = 0.002        # pułapki z mniejszą szansą dojścia idą na koniec ("rzadkie")
     family_quota: int = 4           # tyle wyników z jednej rodziny, zanim pokażemy kolejne z niej
     family_share: float = 0.5       # maks. udział jednej rodziny wariantów w budżecie
+    precision_share: float = 0.15   # część budżetu na końcowe pogłębianie linii głównych z dokładnymi ruchami (0 = bez)
     precision_boost: float = 1.5    # premia (przydział i priorytet) za dokładne ruchy przeciwnika w linii głównej (1 = bez)
     spread: float = 0.7             # rozdział budżetu na rozgałęzienia: udział ~ p^spread (0 = wyłączony)
     # tryb "do godziny"
@@ -380,6 +381,8 @@ class Searcher:
         self._vcp: dict[int, int] = {}         # oceny pozycji po naszych ruchach z głębokości weryfikacji
         self.engine_error: str | None = None   # silnik przestał działać - szukanie skończone wcześniej
         self._verify_t0: float | None = None   # początek weryfikacji
+        self._halted = False                   # szukanie musi się skończyć (przerwanie, awaria silnika)
+        self._errors_in_row = 0
         self.limits_hit: set[str] = set()      # które limity zakończyły szukanie (telemetria)
         self.errors: list[str] = []            # błędy przy rozwijaniu pozycji (poza silnikiem)
         self.timing: Counter = Counter()       # czas (s) w częściach szukania (telemetria)
@@ -420,18 +423,22 @@ class Searcher:
         if self._cancelled() or self._finishing():
             return True
         p = self.p
-        if p.deadline:
-            total = max(60.0, p.deadline - self.t0)
-            reserve = max(600.0, 0.12 * total) if total > 3600 else 0.2 * total  # czas na weryfikację
-            # weryfikacja na większej głębokości jest wykładniczo droższa niż szukanie
-            extra = max(0, p_depth(p) - p.depth - 3)
-            reserve = min(0.4 * total, reserve * VERIFY_COST ** extra)
-            if time.time() >= p.deadline - reserve:
-                return True
+        if p.deadline and time.time() >= self._expand_end():
+            return True
         if len(self.nodes) >= MAX_NODES:
             self.limits_hit.add("nodes")
             return True
         return p.budget > 0 and self.analysed >= p.budget
+
+    def _expand_end(self) -> float:
+        """Tryb do godziny: koniec rozwijania pozycji (deadline minus rezerwa na weryfikację)."""
+        p = self.p
+        total = max(60.0, p.deadline - self.t0)
+        reserve = max(600.0, 0.12 * total) if total > 3600 else 0.2 * total  # czas na weryfikację
+        # weryfikacja na większej głębokości jest wykładniczo droższa niż szukanie
+        extra = max(0, p_depth(p) - p.depth - 3)
+        reserve = min(0.4 * total, reserve * VERIFY_COST ** extra)
+        return p.deadline - reserve
 
     def _verify_end(self) -> float | None:
         """Chwila, do której musi skończyć się weryfikacja (None = bez limitu)."""
@@ -1283,74 +1290,69 @@ class Searcher:
         heap: list = [(0, -1.0, 0, next(tie), root)]
         demotes = 0
         expansions = 0
-        errors_in_row = 0
+        self._errors_in_row = 0
+        self._halted = False
         last_refresh = time.time()
         if self.job:  # „Przerwij” i „Zakończ” przerywają też bieżącą analizę silnika
             self.eng.stop = engine_mod.any_event(self.job.cancel, self.job.finish)
         try:
-            while heap and not self._stop_expanding():
-                if time.time() - last_refresh > QUEUE_REACH_EVERY:
-                    last_refresh = time.time()
-                    t0 = time.time()
-                    for n in self._refresh_queue():
-                        heapq.heappush(heap, (*self._qkey(n), n.ply, next(tie), n))
-                    self.timing["queue"] += time.time() - t0
-                every = max(REBALANCE_EVERY, len(self.nodes) // 1000)
-                if p.spread > 0 and expansions and expansions % every == 0:
+            for phase in ("main", "rest"):
+                while heap and not self._stop_expanding() and not (phase == "main" and self._main_phase_over()):
+                    if time.time() - last_refresh > QUEUE_REACH_EVERY:
+                        last_refresh = time.time()
+                        t0 = time.time()
+                        for n in self._refresh_queue():
+                            heapq.heappush(heap, (*self._qkey(n), n.ply, next(tie), n))
+                        self.timing["queue"] += time.time() - t0
+                    every = max(REBALANCE_EVERY, len(self.nodes) // 1000)
+                    if p.spread > 0 and expansions and expansions % every == 0:
+                        expansions += 1
+                        t0 = time.time()
+                        self._reshare()
+                        heap = [(*self._qkey(n), n.ply, next(tie), n) for n in self.nodes.values()
+                                if not n.expanded and n.ply < p.max_plies]
+                        heapq.heapify(heap)
+                        self.timing["queue"] += time.time() - t0
+                        self.counts["rebuilds"] += 1
+                        if not heap:
+                            break
+                    tier, negp, _, _, node = heapq.heappop(heap)
+                    if node.expanded:
+                        continue
+                    if p.spread > 0:
+                        k = self._qkey(node)
+                        if k[0] > tier or (k[0] == tier and k[1] > negp * 0.99):
+                            heapq.heappush(heap, (*k, node.ply, next(tie), node))  # przydział przekroczony
+                            self.counts["requeued"] += 1
+                            continue
+                    elif (p.family_share < 1 and self.analysed > 100 and node.family
+                          and self.fam_count[node.family] > p.family_share * self.analysed
+                          and demotes < len(heap)):
+                        # bez rozdziału budżetu: jedna rodzina nie zabierze więcej niż family_share
+                        heapq.heappush(heap, (tier, negp * 0.5, node.ply, next(tie), node))
+                        demotes += 1
+                        continue
+                    demotes = 0
+                    self._status(f"Analiza: {self._line_text(node)}")
+                    kids = self._safe_expand(node)
+                    if self._halted:
+                        break
+                    if kids is None:
+                        continue
+                    for child in kids:
+                        if child.ply >= p.max_plies:
+                            continue
+                        heapq.heappush(heap, (*self._qkey(child), child.ply, next(tie), child))
                     expansions += 1
-                    t0 = time.time()
-                    self._reshare()
-                    heap = [(*self._qkey(n), n.ply, next(tie), n) for n in self.nodes.values()
-                            if not n.expanded and n.ply < p.max_plies]
-                    heapq.heapify(heap)
-                    self.timing["queue"] += time.time() - t0
-                    self.counts["rebuilds"] += 1
-                    if not heap:
+                    self._maybe_checkpoint()
+                if phase == "main" and not self._halted and heap and not self._stop_expanding():
+                    # pogłębianie linii głównych; gdy nie ma takich linii, budżet wraca do szukania
+                    if self._deepen(tie):
                         break
-                tier, negp, _, _, node = heapq.heappop(heap)
-                if node.expanded:
-                    continue
-                if p.spread > 0:
-                    k = self._qkey(node)
-                    if k[0] > tier or (k[0] == tier and k[1] > negp * 0.99):
-                        heapq.heappush(heap, (*k, node.ply, next(tie), node))  # przydział przekroczony
-                        self.counts["requeued"] += 1
-                        continue
-                elif (p.family_share < 1 and self.analysed > 100 and node.family
-                      and self.fam_count[node.family] > p.family_share * self.analysed
-                      and demotes < len(heap)):
-                    # bez rozdziału budżetu: jedna rodzina nie zabierze więcej niż family_share
-                    heapq.heappush(heap, (tier, negp * 0.5, node.ply, next(tie), node))
-                    demotes += 1
-                    continue
-                demotes = 0
-                self._status(f"Analiza: {self._line_text(node)}")
-                try:
-                    kids = self.expand(node)
-                    errors_in_row = 0
-                except engine_mod.AnalysisStopped:
-                    node.expanded = False  # przerwane w połowie - pozycja zostaje nierozwinięta
-                    break
-                except engine_mod.EngineFailure as exc:
-                    node.expanded = False
-                    self.engine_error = str(exc)
-                    self._status(f"Silnik przestał działać - kończę szukanie bez weryfikacji ({exc})")
-                    break
-                except Exception as exc:  # noqa: BLE001 - błąd jednej pozycji nie kończy szukania
-                    traceback.print_exc()
-                    node.terminal = "błąd"
-                    self.errors.append(f"{self._line_text(node)}: {type(exc).__name__}: {exc}")
-                    errors_in_row += 1
-                    if errors_in_row >= MAX_ERRORS:
-                        self.engine_error = f"{MAX_ERRORS} błędów z rzędu, ostatni: {type(exc).__name__}: {exc}"
+                    if self._halted:
                         break
                     continue
-                for child in kids:
-                    if child.ply >= p.max_plies:
-                        continue
-                    heapq.heappush(heap, (*self._qkey(child), child.ply, next(tie), child))
-                expansions += 1
-                self._maybe_checkpoint()
+                break
             if not heap:
                 self.limits_hit.add("tree_done")
             # weryfikację przerywa tylko „Przerwij” („Zakończ i zweryfikuj” ma ją wykonać)
@@ -1360,6 +1362,85 @@ class Searcher:
             self.eng.stop = None
         self.calib.save()
         return res
+
+    def _safe_expand(self, node: Node) -> list[Node] | None:
+        """Rozwinięcie z obsługą błędów: None = pozycja z błędem (szukanie idzie dalej);
+        ``self._halted`` = trzeba skończyć (przerwanie, silnik padł, za dużo błędów z rzędu)."""
+        try:
+            kids = self.expand(node)
+            self._errors_in_row = 0
+            return kids
+        except engine_mod.AnalysisStopped:
+            node.expanded = False  # przerwane w połowie - pozycja zostaje nierozwinięta
+            self._halted = True
+        except engine_mod.EngineFailure as exc:
+            node.expanded = False
+            self.engine_error = str(exc)
+            self._status(f"Silnik przestał działać - kończę szukanie bez weryfikacji ({exc})")
+            self._halted = True
+        except Exception as exc:  # noqa: BLE001 - błąd jednej pozycji nie kończy szukania
+            traceback.print_exc()
+            node.terminal = "błąd"
+            self.errors.append(f"{self._line_text(node)}: {type(exc).__name__}: {exc}")
+            self._errors_in_row += 1
+            if self._errors_in_row >= MAX_ERRORS:
+                self.engine_error = f"{MAX_ERRORS} błędów z rzędu, ostatni: {type(exc).__name__}: {exc}"
+                self._halted = True
+        return None
+
+    # ---------------------------------------------- pogłębianie linii głównych
+    def _main_phase_over(self) -> bool:
+        """Czy główne szukanie zużyło swoją część (reszta - ``precision_share`` - idzie na
+        pogłębianie linii głównych z dokładnymi ruchami przeciwnika)."""
+        sh = self.p.precision_share
+        if sh <= 0:
+            return False
+        if self.p.budget > 0:
+            return self.analysed >= self.p.budget * (1 - sh)
+        if self.p.deadline:
+            end = self._expand_end()
+            return time.time() >= self.t0 + (end - self.t0) * (1 - sh)
+        return False
+
+    def _deep_candidate(self, n: Node) -> tuple | None:
+        """Klucz kolejki pogłębiania albo None: otwarta pozycja na linii głównej, w której przeciwnik
+        miał już co najmniej jeden dokładny ruch. Najpierw najwięcej dokładnych ruchów, potem
+        najmniejsza szansa przejścia linii bez błędu, potem dojście."""
+        if n.expanded or n.ply >= self.p.max_plies or n.terminal:
+            return None
+        pr = self.precision(n)
+        if not pr["main"] or pr["narrow"] < 1:
+            return None
+        return (-pr["narrow"], pr["exact_p"], -n.reach)
+
+    def _deepen(self, tie) -> bool:
+        """Etap pogłębiania: rozwija linie główne z dokładnymi ruchami w głąb, aż do końca budżetu.
+        Zwraca False, gdy nie było (albo zabrakło) takich linii - wtedy budżet wraca do zwykłego
+        szukania."""
+        heap = []
+        for n in self.nodes.values():
+            k = self._deep_candidate(n)
+            if k is not None:
+                heap.append((*k, next(tie), n))
+        heapq.heapify(heap)
+        if not heap:
+            return False
+        self._status("Pogłębianie linii głównych z dokładnymi ruchami przeciwnika…")
+        while heap and not self._stop_expanding():
+            *_, node = heapq.heappop(heap)
+            if node.expanded:
+                continue
+            self._status(f"Pogłębianie: {self._line_text(node)}")
+            kids = self._safe_expand(node)
+            if self._halted:
+                return True
+            self.counts["deepened"] += 1
+            for c in kids or []:
+                k = self._deep_candidate(c)
+                if k is not None:
+                    heapq.heappush(heap, (*k, next(tie), c))
+            self._maybe_checkpoint()
+        return bool(heap)
 
     def _maybe_checkpoint(self) -> None:
         if not self.job or not self.job.on_checkpoint:
