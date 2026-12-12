@@ -10,6 +10,23 @@
 - Szukanie kierowane w takie linie: premia w przydziale i kolejce oraz końcowe pogłębianie
   (domyślnie 15% budżetu). Na gambicie Evansa (800 pozycji): 5 → 12 linii głównych z ≥ 2
   dokładnymi ruchami, 1 → 7 z ≥ 3.
+- **Poprawka: pogłębianie schodziło jedną linią do limitu głębokości.** W szukaniu f313e336af
+  (1.d4 Nf6 2.c4) wszystkie 284 pozycje pogłębiania poszły w jedną linię Grünfelda aż do 29.
+  półruchu; 13 z 14 pułapek i wszystkie trudne linie to były warianty tej samej końcówki (17. ruch,
+  dojście ~0,002%). Teraz o kolejności decyduje dojście (× premia za każdy dokładny ruch), pozycje
+  z dojściem < min_reach/10 nie są pogłębiane, a pogłębianie wychodzi najwyżej 6 półruchów poza
+  najgłębsze miejsce zwykłego szukania.
+- **Oczywiste ruchy to nie dokładność:** decyzja z 1–2 dobrymi ruchami, które ludzie razem grają w
+  ≥ 85% (wg partii i modelu albo samego modelu), albo w której Maia daje któremuś dobremu ruchowi
+  ≥ 50% (ustawienie „oczywisty ruch”), nie liczy się już jako dokładny ruch ani trudny moment.
+- **Częste błędy przeciwnika są rozwijane dalej.** Dotąd po błędzie przeciwnika szukanie kończyło
+  gałąź, więc w Traxlerze (szukanie 0ac445a131) 5.Nxf7 - grane w 40% partii, a wg Stockfisha błąd
+  (+1,17 → 0,00) - dostało 0% budżetu, a 5.Bxf7+ 91%. Teraz błąd grany w ≥ 10% partii, po którym
+  nie mamy jeszcze wygranej, ma swoje poddrzewo (to my musimy znać, co dalej). Pozycja przed nim
+  nadal jest pułapką; trudne linie nie przechodzą przez błąd przeciwnika.
+- Pułapki prawie nieosiągalne (dojście < min_reach/10) - najwyżej 2 z jednej rodziny, rzadkie -
+  najwyżej `family_quota`; trudne linie prawie nieosiągalne i z wynikiem 0 odpadają, z jednego
+  wspólnego wejścia (3 momenty) najwyżej 3.
 
 Zmiany na podstawie przeglądu szukania 6d10b954f7 (27.11.2026) i analizy szukania 7d28e7b5fa.
 

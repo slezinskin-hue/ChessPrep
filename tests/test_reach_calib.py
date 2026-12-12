@@ -498,9 +498,9 @@ def test_merge_pgns_repertoire():
 
 # ------------------------------------------------------------------ dokładne linie
 
-def _opp_info(node, good, bad, exact=True):
-    """Ustaw węzłowi przeciwnika ruchy: good/bad = [(uci, p, loss)]."""
-    node.move_info = [{"uci": u, "p": p, "loss": loss, "cp": 0, "maia": p, "san": u, "best": i == 0}
+def _opp_info(node, good, bad, exact=True, maia=0.5):
+    """Ustaw węzłowi przeciwnika ruchy: good/bad = [(uci, p, loss)]; p(Maia) = p × maia."""
+    node.move_info = [{"uci": u, "p": p, "loss": loss, "cp": 0, "maia": p * maia, "san": u, "best": i == 0}
                       for i, (u, p, loss) in enumerate(good + bad)]
     node.n_good, node.good_exact = len(good), exact
     node.p_good = sum(p for _, p, _ in good)
@@ -528,7 +528,7 @@ def test_narrow_moment_with_few_good_moves():
     sr, root = _searcher(color="black")
     sr.p.hard_error, sr.p.obvious_p = 0.25, 0.5
     root.error, root.only_move = 0.35, False     # 35% błędów: za mało na "trudny wybór" (50%)
-    root.n_good, root.good_exact = 2, True
+    root.n_good, root.good_exact, root.p_good = 2, True, 0.65
     good = [{"uci": "e2e4", "san": "e4", "p": 0.4, "cp": 0, "maia": 0.3},
             {"uci": "d2d4", "san": "d4", "p": 0.25, "cp": 0, "maia": 0.2}]
     bad = [{"uci": "f2f3", "san": "f3", "p": 0.35, "cp": 200, "maia": 0.35}]
@@ -537,6 +537,39 @@ def test_narrow_moment_with_few_good_moves():
     root.good_exact, root.moment = False, None   # nie wiadomo, czy reszta ruchów to błędy
     sr._classify_moment(root, good, bad)
     assert root.moment is None or root.moment["type"] != "narrow"
+    # dwa dobre ruchy, które model daje razem 90% - oczywiste, nie trudne
+    root.good_exact, root.moment = True, None
+    good2 = [dict(good[0], maia=0.48), dict(good[1], maia=0.42)]
+    sr._classify_moment(root, good2, bad)
+    assert root.moment is None
+
+
+def test_obvious_pair_is_not_narrow():
+    sr, root = _searcher(color="black")
+    # dwa dobre ruchy grane razem w 95% - żadna dokładność
+    _opp_info(root, [("e2e4", 0.6, 0.0), ("d2d4", 0.35, 0.01)], [("f2f3", 0.05, 0.3)])
+    assert not sr._is_narrow(root)
+    # te same dwa ruchy, ale ludzie często się mylą - wąski moment
+    _opp_info(root, [("e2e4", 0.45, 0.0), ("d2d4", 0.2, 0.01)], [("f2f3", 0.35, 0.3)])
+    assert sr._is_narrow(root)
+    # ... ale gdy Maia daje któremuś dobremu ruchowi ≥ 50%, to naturalny ruch - nie dokładność
+    _opp_info(root, [("e2e4", 0.45, 0.0), ("d2d4", 0.2, 0.01)], [("f2f3", 0.35, 0.3)], maia=1.2)
+    assert not sr._is_narrow(root)
+
+
+def test_deepening_respects_reach_floor_and_depth_cap():
+    sr, root = _searcher(color="black")
+    sr.p.min_reach = 0.002
+    _opp_info(root, [("e2e4", 0.6, 0.0)], [("f2f3", 0.4, 0.3)])
+    a = _play(sr, root, "e4", 0.6)
+    a.best_cp, a.edge_cp = 0, {"e7e5": 0}
+    b = _play(sr, a, "e5")
+    assert sr._deep_candidate(b) is not None
+    b.reach = 0.0001                             # poniżej min_reach × DEEP_REACH_FLOOR
+    assert sr._deep_candidate(b) is None
+    b.reach = 0.5
+    sr._deep_ply_cap = b.ply                     # zwykłe szukanie doszło płyciej
+    assert sr._deep_candidate(b) is None
 
 
 def test_precision_boost_steers_search():
@@ -575,6 +608,17 @@ def test_deepening_phase_split_and_candidates():
     assert sr._deep_candidate(b) is not None     # otwarta pozycja na linii głównej po dokładnym ruchu
     a.edge_cp = {"e7e5": -90}
     assert sr._deep_candidate(b) is None         # nasz ruch zbyt kosztowny - nie linia główna
+
+
+def test_popular_mistake_is_followed():
+    assert S._follow_mistake({"p": 0.40, "cp": 0})            # 5.Nxf7 w Traxlerze: 40% partii
+    assert not S._follow_mistake({"p": 0.05, "cp": 0})        # rzadki błąd - koniec
+    assert not S._follow_mistake({"p": 0.40, "cp": 400})      # już wygrywamy - koniec
+    sr, root = _searcher(color="black")
+    _opp_info(root, [("e2e4", 0.5, 0.0)], [("f2f3", 0.4, 0.2)])
+    good, bad = _play(sr, root, "e4", 0.5), _play(sr, root, "f3", 0.4)
+    c = _play(sr, bad, "e5")
+    assert sr._through_mistake(c) and not sr._through_mistake(_play(sr, good, "e5"))
 
 
 if __name__ == "__main__":

@@ -64,6 +64,8 @@ WIN_K = 0.00368208          # krzywa Lichess: cp -> szansa wygranej
 MISTAKE = 0.10              # spadek szansy wygranej od tej wartości = błąd (jak "mistake" na Lichess)
 MIN_ERROR_CHANCE = 0.08     # pułapka = co najmniej tyle ludzi popełnia tu błąd
 WINNING_CP = 300            # od tej oceny uznajemy pozycję za wygraną - nie rozwijamy dalej
+POPULAR_MISTAKE_P = 0.10    # błąd przeciwnika grany tak często (a my jeszcze nie wygrywamy) rozwijamy
+                            # dalej - to częsta linia, którą trzeba znać (np. 5.Nxf7 w Traxlerze)
 PRIOR_GAMES = 25            # ile partii "jest warta" Maia przy mieszaniu ze statystykami
 SHALLOW_DEPTH = 6           # błąd widoczny do tej głębokości = "nie ukryty"
 HIDDEN_DEPTHS = (2, 4, 6, 8, 10, 12, 14, 16)
@@ -81,6 +83,12 @@ TWO_PHASE_MARGIN = 40  # cp zapasu przy płytkim przeglądzie nowinek (ocena mo�
 MAIN_LINE_COST = 30    # cp: linia główna = nasze ruchy oddają łącznie najwyżej tyle względem najlepszych
 MAIN_OPP_LOSS = 0.03   # ... a ruchy przeciwnika na drodze tracą najwyżej tyle szansy (praktycznie najlepsze)
 NARROW_GOOD = 2        # „wąski” moment: najwyżej tyle dobrych ruchów (policzonych dokładnie)
+NARROW_MAX_GOOD_P = 0.85  # ... i ludzie razem grają je rzadziej niż tak często - inaczej to oczywiste ruchy
+DEEP_NARROW_BONUS = 3.0   # pogłębianie: priorytet = dojście × tyle za każdy dokładny ruch na drodze
+DEEP_REACH_FLOOR = 0.1    # ... nie schodzi niżej niż min_reach × tyle (pozycje praktycznie nieosiągalne)
+DEEP_EXTRA_PLIES = 6      # ... i najwyżej tyle półruchów poza najgłębsze miejsce zwykłego szukania
+RESULT_REACH_FLOOR = 0.1  # wyniki z dojściem < min_reach × tyle: pułapki rzadkie najwyżej po kilka
+                          # z rodziny, trudne linie wcale (zob. collect_traps, collect_hard_lines)
 POP_MIN_GAMES = 20     # tyle partii w naszej pozycji, żeby ocenić, jak często ludzie grają nasz ruch
 MAX_NODES = 300_000    # twardy limit wielkości drzewa (pamięć: ok. 8 KB na węzeł)
 MAX_ERRORS = 5         # tyle błędów z rzędu przy rozwijaniu pozycji (poza silnikiem) kończy szukanie
@@ -331,6 +339,30 @@ class Job:
 
 def _is_recapture(board: chess.Board, move: chess.Move, last: chess.Move | None) -> bool:
     return last is not None and board.is_capture(move) and move.to_square == last.to_square
+
+
+def _follow_mistake(d: dict) -> bool:
+    """Czy rozwijać dalej błąd przeciwnika: zwykle nie (już się pomylił), chyba że to częsty ruch,
+    po którym nie mamy jeszcze wygranej - wtedy to my musimy znać, co dalej (np. 5.Nxf7 w Traxlerze)."""
+    return d["p"] >= POPULAR_MISTAKE_P and d["cp"] < WINNING_CP
+
+
+def _obvious_good(good: list[dict], p_good: float) -> bool:
+    """Dobre ruchy są oczywiste, gdy ludzie razem grają je prawie zawsze - wg rozkładu ruchów
+    (partie + model, po kalibracji) albo wg samego modelu."""
+    maia = sum(d.get("maia", 0.0) or 0.0 for d in good)
+    return p_good >= NARROW_MAX_GOOD_P or maia >= NARROW_MAX_GOOD_P
+
+
+def _cap(items: list, keyf, quota: int) -> list:
+    """Najwyżej ``quota`` elementów z każdej grupy (reszta odpada), kolejność bez zmian."""
+    out, cnt = [], Counter()
+    for it in items:
+        k = keyf(it)
+        if cnt[k] < quota:
+            cnt[k] += 1
+            out.append(it)
+    return out
 
 
 def _diversify(items: list, keyf, quota: int) -> list:
@@ -783,14 +815,15 @@ class Searcher:
         replies = 0
         for d in node.move_info:
             u = d["uci"]
-            if d["loss"] >= MISTAKE and not d["best"]:
-                continue  # przeciwnik się pomylił - dalej nie trzeba
+            mistake = d["loss"] >= MISTAKE and not d["best"]
+            if mistake and not _follow_mistake(d):
+                continue
             if not d["best"] and replies >= p.opp_max_replies:
                 continue
             if d["cp"] < p.min_eval:
                 continue  # nie powinno się zdarzyć (minimax), ale na wszelki wypadek
             pr = d["p"]
-            cond = pr / node.p_good if d["loss"] < MISTAKE else 0.05
+            cond = pr / node.p_good if not mistake else pr
             child = self._add_child(node, chess.Move.from_uci(u), pr, max(cond, 0.05), 1.0, d["cp"])
             if child is not None:
                 out.append(child)
@@ -952,6 +985,9 @@ class Searcher:
             # kilka dobrych ruchów - trudne tylko, gdy żaden nie jest naturalny
             if max((d["maia"] for d in good), default=0) >= p.obvious_p:
                 reasons_obvious.append("naturalny ruch")
+            # ... i gdy razem nie są oczywiste (np. dwa ruchy, które ludzie grają prawie zawsze)
+            if _obvious_good(good, node.p_good):
+                reasons_obvious.append("oczywiste ruchy")
         if reasons_obvious:
             return
         bad_sorted = sorted(bad, key=lambda d: -d["p"])
@@ -1170,17 +1206,21 @@ class Searcher:
                 c.prio = self._prio(c.creach, c.reach)
         self.counts["precision_boost"] += 1
 
-    @staticmethod
-    def _is_narrow(x: Node) -> bool:
-        """Decyzja przeciwnika z 1-2 dobrymi ruchami (policzonymi dokładnie), niewymuszona."""
+    def _is_narrow(self, x: Node) -> bool:
+        """Decyzja przeciwnika z 1-2 dobrymi ruchami (policzonymi dokładnie), niewymuszona
+        i nieoczywista: gdy ludzie i tak prawie zawsze grają któryś z dobrych ruchów (łącznie
+        ≥ NARROW_MAX_GOOD_P) albo Maia daje któremuś z nich ≥ ``obvious_p`` (domyślnie 50%),
+        żadna to dokładność - nawet jeśli dobre są tylko dwa."""
         if not x.expanded or not x.move_info or not x.good_exact or x.n_good > NARROW_GOOD or x.refuted:
             return False
         legal = x.board.legal_moves.count()
         if legal == 1 or (x.board.is_check() and legal <= 3):
             return False
+        good = [d for d in x.move_info if d["loss"] < MISTAKE]
+        if _obvious_good(good, x.p_good) or max((d.get("maia", 0.0) or 0.0 for d in good), default=0) >= self.p.obvious_p:
+            return False  # któryś dobry ruch jest naturalny (Maia ≥ obvious_p) - to nie dokładność
         # samo odbicie figury to żadna dokładność
-        good = [d["uci"] for d in x.move_info if d["loss"] < MISTAKE]
-        return not (len(good) == 1 and _is_recapture(x.board, chess.Move.from_uci(good[0]), x.move))
+        return not (len(good) == 1 and _is_recapture(x.board, chess.Move.from_uci(good[0]["uci"]), x.move))
 
     def _narrow_moment(self, x: Node) -> dict:
         """Opis wąskiej decyzji (jak trudny moment) dla linii głównych z serią dokładnych ruchów."""
@@ -1194,6 +1234,18 @@ class Searcher:
                         for d in bad[:3]],
                 "hidden": x.hidden, "hidden_depth": x.hidden_depth, "hidden_max": x.hidden_max,
                 "calibrated": x.calibrated, "games": x.games_total, "confidence": self.confidence(x)}
+
+    def _through_mistake(self, n: Node) -> bool:
+        """Czy droga do pozycji prowadzi przez błąd przeciwnika (rozwijany, bo częsty)."""
+        for x in n.path()[1:]:
+            par = x.parent
+            if par.board.turn == self.side or not par.move_info:
+                continue
+            u = x.move.uci()
+            d = next((d for d in par.move_info if d["uci"] == u), None)
+            if d is not None and d["loss"] >= MISTAKE and not d.get("best"):
+                return True
+        return False
 
     def precision(self, n: Node) -> dict:
         """Jak dokładnie musi grać przeciwnik na drodze do pozycji.
@@ -1408,16 +1460,25 @@ class Searcher:
         najmniejsza szansa przejścia linii bez błędu, potem dojście."""
         if n.expanded or n.ply >= self.p.max_plies or n.terminal:
             return None
+        if n.reach < self.p.min_reach * DEEP_REACH_FLOOR:
+            return None
+        if n.ply >= getattr(self, "_deep_ply_cap", 10 ** 6):
+            return None
         pr = self.precision(n)
         if not pr["main"] or pr["narrow"] < 1:
             return None
-        return (-pr["narrow"], pr["exact_p"], -n.reach)
+        # dojście z premią za dokładne ruchy: seria dokładnych ruchów idzie głębiej, ale nie
+        # wyprzedza bez końca innych linii (sam licznik dokładnych ruchów prowadził jedną linią
+        # prosto do max_plies)
+        return (-(n.reach * DEEP_NARROW_BONUS ** pr["narrow"]), pr["exact_p"])
 
     def _deepen(self, tie) -> bool:
         """Etap pogłębiania: rozwija linie główne z dokładnymi ruchami w głąb, aż do końca budżetu.
         Zwraca False, gdy nie było (albo zabrakło) takich linii - wtedy budżet wraca do zwykłego
         szukania."""
         heap = []
+        deepest = max((n.ply for n in self.nodes.values() if n.expanded), default=0)
+        self._deep_ply_cap = deepest + DEEP_EXTRA_PLIES
         for n in self.nodes.values():
             k = self._deep_candidate(n)
             if k is not None:
@@ -1675,8 +1736,16 @@ class Searcher:
         # oczekiwana strata przeciwnika na partię od pozycji startowej (× stopień ukrycia)
         cands.sort(key=lambda n: -(n.reach * n.trick * self._hidden_factor(n)))
         main = [n for n in cands if n.reach >= self.p.min_reach]
-        rare = [n for n in cands if n.reach < self.p.min_reach]
-        return _diversify(main, self._family_key, self.p.family_quota) + rare
+        floor = self.p.min_reach * RESULT_REACH_FLOOR
+        rare = [n for n in cands if floor <= n.reach < self.p.min_reach]
+        tiny = [n for n in cands if n.reach < floor]
+        # rzadkie i prawie nieosiągalne: najwyżej family_quota na rodzinę (dłuższy prefiks - po
+        # wspólnym długim wejściu to i tak jedna pułapka w kilku wersjach)
+        q = max(1, self.p.family_quota)
+        tiny_k = lambda n: self._family_key(n, 12)
+        tiny = _cap(tiny, tiny_k, max(1, q // 2))
+        return (_diversify(main, self._family_key, self.p.family_quota)
+                + _cap(_diversify(rare, self._family_key, q), lambda n: self._family_key(n, 8), q) + tiny)
 
     # ------------------------------------------------------------ wyniki: trudne linie
     def collect_hard_lines(self) -> list[dict]:
@@ -1686,8 +1755,13 @@ class Searcher:
         (premia za jedyne ruchy). Późne momenty liczą się mniej, bo rzadko się do nich dochodzi.
         """
         cands = []
+        floor = self.p.min_reach * RESULT_REACH_FLOOR
         for n in self.nodes.values():
             if n.refuted or n.verified is False or not self._alive(n):
+                continue
+            if n.reach < floor:  # praktycznie nieosiągalne - linia z krótszym wejściem wystarczy
+                continue
+            if self._through_mistake(n):  # przeciwnik już się pomylił - to nie "dokładna gra"
                 continue
             if n.moment is not None:
                 moments = [x for x in n.path() if x.moment is not None and not x.refuted]
@@ -1725,7 +1799,9 @@ class Searcher:
             if key not in seen:
                 seen.add(key)
                 dedup.append(c)
-        return _diversify(dedup, lambda c: tuple(x.id for x in c["moments"][:2]), 2)
+        dedup = [c for c in dedup if c["score"] > 0]
+        return _cap(_diversify(dedup, lambda c: tuple(x.id for x in c["moments"][:2]), 2),
+                    lambda c: tuple(x.id for x in c["moments"][:3]), 3)
 
     # ------------------------------------------------------------ wyniki: nowinki
     def _follow_value(self, n: Node, plies: int = 5) -> float:

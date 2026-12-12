@@ -30,6 +30,12 @@
   błędu). Gdy takich linii nie ma, budżet wraca do zwykłego szukania. Pomiar (ten sam gambit
   Evansa, 800 pozycji): linie główne z ≥ 2 dokładnymi ruchami 5 → **12** (15%) → 14 (30%), z ≥ 3
   dokładnymi 1 → **7** → 7; pułapek 78 → 74 → 78, nowinek bez zmian (50).
+  **Poprawka (11.12.2026, szukanie f313e336af):** kolejność „najwięcej dokładnych ruchów” sprawiała,
+  że każdy krok w tę samą linię dokładał ruch i linia wygrywała zawsze - 284 pozycje poszły jedną
+  linią do 29. półruchu (pułapki w 17. ruchu z dojściem 0,002%). Teraz klucz = dojście ×
+  3^(dokładne ruchy), próg dojścia min_reach/10, najwyżej 6 półruchów poza najgłębsze miejsce
+  zwykłego szukania. Dodatkowo decyzja z dobrymi ruchami granymi łącznie w ≥ 85% albo z dobrym
+  ruchem, któremu Maia daje ≥ `obvious_p` (50%), nie jest dokładnym ruchem („oczywiste ruchy”).
 * **Dalej:**
   * Tańsze liczenie `n_good`: MultiPV 4–5 w płytkim przeglądzie tylko w pozycjach przeciwnika,
     gdy MultiPV 3 nie rozstrzyga (S).
