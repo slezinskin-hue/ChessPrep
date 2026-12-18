@@ -97,6 +97,8 @@ DEEP_FAMILY_SHARE = 1 / 3  # ... jedna rodzina (4 półruchy) najwyżej taka cz�
 DEEP_FAMILY_REACH = 4.0   # ... i najwyżej tyle × jej udział w dojściu (wśród rodzin w drzewie) ...
 DEEP_FAMILY_MIN = 10      # ... ale zawsze co najmniej tyle pozycji
 DEEP_FAMILY_PLIES = 4     # rodzina w pogłębianiu = pierwsze tyle półruchów
+DEEP_ROOT_CHECK_MIN = 15  # weryfikacja sprawdza dokładne ruchy, pod którymi pogłębiono co najmniej tyle pozycji ...
+DEEP_ROOT_CHECK_N = 8     # ... najwyżej tyle (od największej liczby pozycji)
 DEPTH_FULL_REACH = 0.10   # głębokość silnika: pełna (depth) od takiego dojścia ...
 DEPTH_MID_REACH = 0.01    # ... depth - DEPTH_MID_DROP od takiego ...
 DEPTH_MID_DROP = 2
@@ -148,6 +150,7 @@ class SearchParams:
     verify_minutes: int = 0         # limit czasu weryfikacji w trybie liczby pozycji (0 = bez limitu)
     opp_extra_shallow: bool = True  # rzadsze ruchy przeciwnika (poza opp_max_replies) oceniane płycej
     novelty_two_phase: bool = True  # nowinki w teorii: najpierw płytko wszystkie, głęboko obiecujące
+    my_two_phase: bool = True       # nasze pozycje: płytki przegląd kandydatów, głęboko tylko te w progach
     use_lichess: bool = True
     lichess_source: str = "players"  # "players" | "masters" | "both"
     use_local_db: bool = True
@@ -462,6 +465,8 @@ class Searcher:
         self.timing: Counter = Counter()       # czas (s) w częściach szukania (telemetria)
         self.counts: Counter = Counter()       # liczniki zdarzeń (telemetria)
         self.deep_fam: Counter = Counter()     # pogłębione pozycje per rodzina (telemetria, limit rodziny)
+        self.deep_roots: Counter = Counter()   # pogłębione pozycje per dokładny ruch, pod którym leżą (id węzła)
+        self.deep_root_loss: dict[int, float] = {}  # strata najlepszego złego ruchu w chwili pogłębiania
         self._verify_items = 28                # szacowana liczba wyników do weryfikacji (aktualizuje zapis częściowy)
         self._tele0 = self._tele_snapshot()     # stan liczników na starcie (telemetria = różnica)
         # równoległe rozwijanie (kilka procesów silnika): drzewo zmienia jeden wątek naraz (blokada
@@ -800,6 +805,8 @@ class Searcher:
         depth = self.node_depth(node)
         if p.novelty_two_phase and multipv > p.my_candidates and depth > 12:
             lines = self._two_phase(node.board, depth, multipv)
+        elif p.my_two_phase and multipv > 1 and depth > 12:
+            lines = self._two_phase_mine(node.board, depth, multipv)
         else:
             lines = self.eng.analyse(node.board, depth=depth, multipv=multipv)
         self.analysed += 1
@@ -923,6 +930,24 @@ class Searcher:
                 out.append(child)
             replies += 1
         return out
+
+    def _two_phase_mine(self, b: chess.Board, depth: int, multipv: int) -> list:
+        """Nasze MultiPV (poza teorią) dwufazowo: płytki przegląd kandydatów, na pełnej głębokości
+        najlepszy i ruchy, które z zapasem TWO_PHASE_MARGIN mieszczą się w ``min_eval`` / ``max_drop``.
+        Średnio odpada ~1/3 linii (ruchy, których i tak nie rozwijamy); pomiar: ~12% mniej czasu."""
+        p = self.p
+        quick = self.eng.analyse(b, depth=max(10, depth - 6), multipv=multipv)
+        if not quick:
+            return quick
+        best = self.my_cp(quick[0])
+        keep = [l.move for i, l in enumerate(quick)
+                if i == 0 or (self.my_cp(l) >= p.min_eval - TWO_PHASE_MARGIN
+                              and best - self.my_cp(l) <= p.max_drop + TWO_PHASE_MARGIN)]
+        if len(keep) == len(quick):
+            return self.eng.analyse(b, depth=depth, multipv=multipv)
+        self.counts["my_two_phase_dropped"] += len(quick) - len(keep)
+        return self.eng.analyse(b, depth=depth, multipv=len(keep),
+                                moves=[chess.Move.from_uci(u) for u in keep])
 
     def _two_phase(self, b: chess.Board, depth: int, multipv: int) -> list:
         """Szerokie MultiPV (nowinki w teorii) dwufazowo: najpierw wszystkie kandydaty płytko,
@@ -1702,6 +1727,19 @@ class Searcher:
                 stack.append((c, s * w / tot))
         return out
 
+    def _deep_root(self, n: Node) -> Node | None:
+        """Ostatni pewny dokładny ruch przeciwnika (``_deep_root_ok``) na drodze do ``n``."""
+        last = None
+        for x in n.path()[:-1]:
+            if x.board.turn != self.side and self._deep_root_ok(x):
+                last = x
+        return last
+
+    @staticmethod
+    def _min_bad_loss(x: Node) -> float | None:
+        bad = [d["loss"] for d in x.move_info if d["loss"] >= MISTAKE]
+        return min(bad) if bad else None
+
     def _deep_info(self, n: Node) -> tuple[int, int] | None:
         """(liczba pewnych dokładnych ruchów przeciwnika na drodze, półruchy od ostatniego z nich)
         albo None, gdy na drodze nie ma żadnego."""
@@ -1801,6 +1839,12 @@ class Searcher:
             fam_busy[fam] -= 1
             self.counts["deepened"] += 1
             self.deep_fam[fam] += 1
+            root = self._deep_root(node)
+            if root is not None:
+                self.deep_roots[root.id] += 1
+                if root.id not in self.deep_root_loss:
+                    loss = self._min_bad_loss(root)
+                    self.deep_root_loss[root.id] = round(loss, 4) if loss is not None else None
             for c in kids or []:
                 k = self._deep_candidate(c)
                 if k is not None:
@@ -1935,6 +1979,8 @@ class Searcher:
                     ver["interrupted"] = True
                     break
                 ver[kind] += 1
+            if not ver.get("interrupted"):
+                ver["deep_roots"] = self._verify_deep_roots()
             ver["cut"] = self.cut_count
             if self.job:
                 self.job.verify_eta = 0.0
@@ -1992,6 +2038,7 @@ class Searcher:
                 "seconds": {k: round(v, 1) for k, v in self.timing.items()},
                 "counts": dict(self.counts), "open": open_nodes, "over_share": tier1,
                 "deepened_families": [{"line": k, "n": c} for k, c in self.deep_fam.most_common(5)],
+                "deep_roots": self._deep_roots_info(),
                 "max_ply": max((n.ply for n in self.nodes.values() if n.expanded), default=0),
                 "limits": sorted(self.limits_hit), "errors": self.errors[:10],
                 "engine_error": self.engine_error}
@@ -2255,6 +2302,51 @@ class Searcher:
                     if t.verified is not False:
                         t.verified = True
                     break
+
+    def _verify_deep_roots(self) -> int:
+        """Ponowna ocena (głębokość weryfikacji) dokładnych ruchów, pod którymi pogłębianie
+        rozwinęło najwięcej pozycji - żeby wynik pokazał, czy ten czas poszedł na prawdziwy
+        wąski moment (francuska 1098b3655b: 9.Na4 Qa5+ „jedyny ruch” na gł. 22, odrzucony na 25)."""
+        done = 0
+        for nid, cnt in self.deep_roots.most_common(DEEP_ROOT_CHECK_N):
+            if cnt < DEEP_ROOT_CHECK_MIN:
+                break
+            x = self.nodes.get(nid)
+            if x is None or x.reverified:
+                continue
+            if self._verify_time_over():
+                break
+            self._status(f"Weryfikacja pogłębianego momentu: {self._line_text(x)}")
+            try:
+                self.reverify_opponent(x)
+            except (VerifyTimeout, engine_mod.AnalysisStopped):
+                break
+            except engine_mod.EngineFailure as exc:
+                self.engine_error = str(exc)
+                break
+            done += 1
+        return done
+
+    def _deep_roots_info(self) -> list[dict]:
+        """Dokładne ruchy, pod którymi pogłębiano (najwięcej pozycji): czy weryfikacja je potwierdziła.
+        ``status``: ok / rejected (po ponownej ocenie to już nie wąska decyzja) / unchecked."""
+        out = []
+        for nid, cnt in self.deep_roots.most_common(12):
+            x = self.nodes.get(nid)
+            if x is None:
+                continue
+            if not x.reverified:
+                status = "unchecked"
+            elif x.refuted or not self._is_narrow(x):
+                status = "rejected"
+            else:
+                status = "ok"
+            after = self._min_bad_loss(x) if x.reverified else None
+            out.append({"line": [y.san for y in x.path()[1:]],
+                        "line_uci": [y.move.uci() for y in x.path()[1:]],
+                        "n": cnt, "status": status, "loss_before": self.deep_root_loss.get(nid),
+                        "loss_after": round(after, 4) if after is not None else None})
+        return out
 
     def reverify_opponent(self, n: Node) -> None:
         """Czy "błąd" przeciwnika nadal jest błędem na głębokości weryfikacji + głębokość ukrycia."""

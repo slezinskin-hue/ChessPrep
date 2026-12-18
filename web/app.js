@@ -1186,23 +1186,52 @@ function budgetMap(res) {
   };
   if (res.tree) walk(res.tree, [], []);
   const total = shallow + fams.reduce((a, f) => a + f.analysed, 0);
+  // dokładne ruchy, pod którymi pogłębiano, a weryfikacja je odrzuciła (telemetria; nowe szukania)
+  const roots = ((res.stats || {}).telemetry || {}).deep_roots || [];
+  const rejected = roots.filter((r) => r.status === "rejected");
   fams.forEach((f) => {
     f.share = total ? f.analysed / total : 0;
     f.over = f.share >= 0.01 && f.share > BUDGET_OVER * f.reach;
+    const key = f.uci.join(",");
+    // moment w tej rodzinie albo płycej (wtedy dotyczy kilku rodzin)
+    f.rejected = rejected.filter((r) => {
+      const k = r.line_uci.slice(0, BUDGET_FAMILY_PLIES).join(",");
+      return r.line_uci.length >= BUDGET_FAMILY_PLIES ? k === key : key.startsWith(k + ",") || !k;
+    });
   });
   fams.sort((a, b) => b.analysed - a.analysed);
-  bm = { fams, total, shallow };
+  bm = { fams, total, shallow, roots, rejected };
   BUDGET_MAP.set(res, bm);
   return bm;
 }
 
+function fmtLoss(x) { return x == null ? "?" : (x * 100).toFixed(1) + "%"; }
+
+// Pogłębianie pod dokładnymi ruchami przeciwnika: które momenty weryfikacja potwierdziła, a które odrzuciła.
+function deepRootsHtml(rootFen, roots, rejected) {
+  if (!roots || !roots.length) return "";
+  const lost = rejected.reduce((a, r) => a + r.n, 0);
+  const all = roots.reduce((a, r) => a + r.n, 0);
+  const st = { ok: "potwierdzony", rejected: "odrzucony", unchecked: "nie sprawdzony" };
+  const rows = roots.slice(0, 8).map((r) => `<tr class="${r.status === "rejected" ? "over" : ""}">
+      <td class="l">${movesText(rootFen, r.line)}</td><td>${r.n}</td>
+      <td>${fmtLoss(r.loss_before)} → ${r.loss_after == null ? "–" : fmtLoss(r.loss_after)}</td><td>${st[r.status] || r.status}</td></tr>`).join("");
+  return `<p class="small">${rejected.length
+      ? `<b class="warntxt">⚠ ${lost} z ${all} pozycji pogłębiania poszło pod ${rejected.length} ${plural(rejected.length, "moment odrzucony", "momenty odrzucone", "momentów odrzuconych")} przez weryfikację</b>`
+      : "Pogłębianie: żaden ze sprawdzonych momentów nie został odrzucony przez weryfikację."}</p>
+    <table class="bmap"><tr><th class="l">dokładny ruch przeciwnika (pogłębiano pod nim)</th><th>pozycji</th>
+      <th title="Strata najlepszego złego ruchu: w szukaniu → po weryfikacji (wąski moment, gdy ≥ 10%)">strata złego ruchu</th><th>weryfikacja</th></tr>${rows}</table>`;
+}
+
 function budgetMapHtml(res) {
-  const { fams, total, shallow } = budgetMap(res);
+  const { fams, total, shallow, roots, rejected } = budgetMap(res);
   if (fams.length < 2) return "";
   const rootFen = res.params.fen;
   const over = fams.filter((f) => f.over);
   const shown = fams.slice(0, 12);
   for (const f of over) if (!shown.includes(f)) shown.push(f);  // ostrzeżenia zawsze widać
+  for (const f of fams) if (f.rejected.length && !shown.includes(f)) shown.push(f);
+  const rejTitle = (f) => f.rejected.map((r) => `${movesText(rootFen, r.line).replace(/<[^>]*>/g, "")}: ${r.n} pogłębionych pozycji, strata najlepszego złego ruchu ${fmtLoss(r.loss_before)} → ${fmtLoss(r.loss_after)}`).join("\n");
   const rest = fams.filter((f) => !shown.includes(f));
   const maxShare = Math.max(...shown.map((f) => f.share), 0.001);
   const ratio = (f) => (f.reach > 0 ? f.share / f.reach : Infinity);
@@ -1211,7 +1240,8 @@ function budgetMapHtml(res) {
       <td class="l">${movesText(rootFen, f.san)} <span class="opening" data-op="${f.uci.join(",")}"></span></td>
       <td>${reachStr(f.reach)}</td>
       <td><span class="bar" style="width:${Math.max(1, Math.round(50 * f.share / maxShare))}px"></span> ${pctStr(f.share)}</td>
-      <td>${f.analysed}</td><td>${f.over ? "⚠ " : ""}${ratioStr(f)}</td></tr>`).join("");
+      <td>${f.analysed}</td><td>${f.over ? "⚠ " : ""}${ratioStr(f)}${f.rejected.length
+        ? ` <span class="rejtag" title="Pogłębiana pod „dokładnym ruchem”, który weryfikacja odrzuciła:\n${esc(rejTitle(f))}">odrzucony moment</span>` : ""}</td></tr>`).join("");
   const restRow = rest.length ? `<tr class="muted"><td class="l">pozostałe ${rest.length} ${plural(rest.length, "rodzina", "rodziny", "rodzin")}</td>
       <td>${reachStr(rest.reduce((a, f) => a + f.reach, 0))}</td><td>${pctStr(rest.reduce((a, f) => a + f.share, 0))}</td>
       <td>${rest.reduce((a, f) => a + f.analysed, 0)}</td><td></td></tr>` : "";
@@ -1224,7 +1254,7 @@ function budgetMapHtml(res) {
       Na Twoich ruchach dojście się nie zmniejsza (wybierasz je Ty), więc rodziny różniące się tylko Twoim ruchem mają podobne dojście.
       Ostrzeżenie: udział w budżecie ponad ${BUDGET_OVER}× większy niż dojście (przy udziale ≥ 1%).</p>
     <table class="bmap"><tr><th class="l">rodzina</th><th>dojście</th><th>udział w budżecie</th><th>pozycji</th><th>udział / dojście</th></tr>
-    ${rows}${restRow}${shallowRow}</table></details>`;
+    ${rows}${restRow}${shallowRow}</table>${deepRootsHtml(rootFen, roots, rejected)}</details>`;
 }
 
 // ------------------------------------------------------------------ nazwy debiutów (ECO)
@@ -2144,6 +2174,14 @@ $("#btn-settings").addEventListener("click", () => loadCalib());
 // ------------------------------------------------------------------ zakładka „Obciążenie”
 
 const LOAD = { sys: null, sel: null };
+
+// Krótki opis profilu obciążenia: „Średnie · 2×6 wątków, Hash 640 MB”.
+function loadShort(d) {
+  if (!d) return "";
+  const names = { max: "Maksymalne", medium: "Średnie", low: "Niskie", custom: "Własne", config: "config.local.json" };
+  const name = names[d.profile] || d.label || d.profile || "";
+  return `${name} · ${d.processes || 1}×${d.threads || "?"} wątków, Hash ${d.hash_mb || "?"} MB`;
+}
 
 function loadTotals(d) {
   const hw = (LOAD.sys && LOAD.sys.hardware) || {};

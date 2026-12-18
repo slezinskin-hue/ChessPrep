@@ -231,6 +231,7 @@ table.bmap th, table.bmap td { padding: 1px 6px; text-align: right; white-space:
 table.bmap th { color: var(--muted); font-weight: normal; }
 table.bmap td.l { text-align: left; white-space: normal; }
 table.bmap tr.over td { color: var(--warn); }
+.rejtag { font-size: 11px; padding: 0 4px; border: 1px solid var(--bad); color: var(--bad); border-radius: 3px; }
 table.bmap .bar { display: inline-block; height: 7px; background: var(--accent); vertical-align: middle; border-radius: 2px; }
 .opening { color: var(--muted); font-size: 11px; font-style: italic; }
 

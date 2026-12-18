@@ -2,6 +2,26 @@
 
 ## [Niewydane]
 
+### Przegląd 18.12.2026 – dokończenie
+- **Odrzucone momenty pogłębiania:** szukanie zapamiętuje, pod którym dokładnym ruchem przeciwnika
+  pogłębiło każdą pozycję; weryfikacja ocenia ponownie momenty z ≥ 15 pogłębionymi pozycjami
+  (najwyżej 8). Telemetria `deep_roots` (pozycji, strata złego ruchu przed → po, ok / odrzucony /
+  nie sprawdzony). Mapa budżetu oznacza rodziny „odrzucony moment” i ma tabelę momentów z sumą
+  pozycji pogłębiania, które poszły pod odrzucone momenty.
+- **Dwufazowe MultiPV w naszych pozycjach** (`my_two_phase`, domyślnie włączone): płytki przegląd
+  (gł. − 6), na pełnej głębokości najlepszy ruch i ruchy w `min_eval` / `max_drop` z zapasem 40 cp.
+  Pomiar (`tests/bench_two_phase.py`, 40 naszych pozycji z zapisanych szukań, gł. 20): 12,7–18,6%
+  mniej czasu; inny zestaw kandydatów w 8 z 40 pozycji przy 13 z 40 między dwoma zwykłymi przebiegami
+  (szum wielowątkowego silnika); 1 dobry ruch odrzucony w fazie płytkiej.
+- Hash przy 4 procesach × 6 wątków (8 pozycji, gł. 21): 256 MB 15,7 s, 512 MB 16,0 s, 1024 MB
+  14,9 s – bez wyraźnej różnicy, profile zostają bez zmian.
+- **Poprawka:** brakująca funkcja `loadShort` w oknie – wyniki każdego nowego szukania (z profilem
+  obciążenia) nie wyświetlały się, a pasek postępu trwającego szukania przestawał się odświeżać.
+- Próbne szukanie na nowym kodzie (Caro-Kann 3.e5 Bf5, czarne, 600 pozycji, gł. 20 / weryfikacja 23,
+  Średnie = 2×6 wątków, bez ocen z pamięci): 25 min razem z weryfikacją (3 min), obciążenie obu
+  procesów ~88%, bez błędów i restartów silnika; udziały rodzin w budżecie zgodne z dojściem (bez
+  ostrzeżeń mapy budżetu, odtworzenie bez zalewania).
+
 ### Przegląd 18.12.2026 – etap 2: obciążenie komputera i przygotowanie
 - **Kilka procesów silnika naraz** (`EnginePool` w `engine.py`): szukanie liczy kilka pozycji
   równolegle na osobnych procesach Stockfisha; weryfikacja i analiza w oknie idą na jednym procesie

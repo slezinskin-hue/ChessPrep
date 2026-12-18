@@ -158,7 +158,9 @@ Możesz też dwukrotnie kliknąć `ChessPrep.bat`. Jeśli program nie znajdzie s
      karze; siła, zysk, koszt, ukrycie i liczba partii są w **Szczegółach**,
    * **Mapa budżetu** (nad pułapkami) porównuje udział każdej rodziny wariantów (4 półruchy) w
      przeanalizowanych pozycjach z szansą dojścia; ⚠ = rodzina zabrała ponad 5× więcej, niż wynika
-     z dojścia. Przy rodzinach widać nazwę debiutu (ECO) z zapamiętanych odpowiedzi Lichess,
+     z dojścia. Przy rodzinach widać nazwę debiutu (ECO) z zapamiętanych odpowiedzi Lichess.
+     „Odrzucony moment” = rodzina pogłębiana pod „jedynym ruchem” przeciwnika, którego weryfikacja
+     na większej głębokości nie potwierdziła (tabela pod mapą pokazuje, ile pozycji to kosztowało),
    * nowinka oznaczona **< N partii** to ruch spoza obciętej listy explorera Lichess – grany rzadziej
      niż najrzadszy ruch z listy (może nawet nigdy), a nie pewne TN,
    * *Drzewo* rysuje gałęzie dopiero po rozwinięciu (szybkie także przy ~20 tys. pozycji),

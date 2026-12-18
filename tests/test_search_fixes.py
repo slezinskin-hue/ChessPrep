@@ -101,6 +101,52 @@ def test_deep_family_cap_and_telemetry():
         S.DEEP_FAMILY_PLIES = old
 
 
+def test_deep_roots_rejected_by_verification():
+    """Pogłębianie zapamiętuje dokładny ruch, pod którym rozwinęło pozycje; weryfikacja ocenia go
+    ponownie i telemetria pokazuje, że moment odrzucono (jak 9.Na4 Qa5+ we francuskiej)."""
+    old = S.DEEP_ROOT_CHECK_MIN
+    S.DEEP_ROOT_CHECK_MIN = 1
+    try:
+        sr, root, a, b = _main_line()
+        sr.p.budget, sr.p.precision_share = 1, 0.15
+
+        def fake_expand(node):
+            node.expanded = True
+            sr.analysed += 1
+            return []
+        sr._safe_expand = fake_expand
+        import itertools
+        sr._deepen(itertools.count())
+        assert sr.deep_roots == {root.id: 1} and sr.deep_root_loss[root.id] == 0.3
+        info = sr._deep_roots_info()
+        assert info[0]["status"] == "unchecked" and info[0]["line"] == []
+        # na głębokości weryfikacji f3 traci już tylko kilka cp - to nie jest wąska decyzja
+        sr.eng = _Eng({"e2e4": 0, "f2f3": -5})
+        sr.eng_shallow = sr.eng
+        sr.p.verify_depth = 25
+        assert sr._verify_deep_roots() == 1
+        info = sr._deep_roots_info()[0]
+        assert info["status"] == "rejected" and info["n"] == 1 and info["loss_before"] == 0.3, info
+        assert sr._telemetry()["deep_roots"][0]["status"] == "rejected"
+    finally:
+        S.DEEP_ROOT_CHECK_MIN = old
+
+
+def test_my_two_phase_drops_hopeless_candidates():
+    sr, root = _searcher()                        # my = białe
+    sr.p.max_drop, sr.p.min_eval = 50, -50
+    sr.eng = _Eng({"e2e4": 30, "d2d4": 0, "a2a3": -60, "h2h4": -200})
+    lines = sr._two_phase_mine(root.board, 22, 4)
+    quick, full = sr.eng.calls
+    assert quick[:2] == (16, 4) and full[0] == 22
+    # a3: strata 90 cp mieści się w max_drop + zapas 40; h4 (-200) już nie
+    assert set(full[2]) == {"e2e4", "d2d4", "a2a3"} and sr.counts["my_two_phase_dropped"] == 1
+    assert [l.move for l in lines] == ["e2e4", "d2d4", "a2a3"]
+    sr.eng = _Eng({"e2e4": 30, "d2d4": 20})       # nic do odrzucenia: zwykłe MultiPV
+    sr._two_phase_mine(root.board, 22, 4)
+    assert sr.eng.calls[-1] == (22, 4, None)
+
+
 # ------------------------------------------------------------------ 3. głębokość od dojścia
 
 def test_depth_by_reach():
