@@ -19,6 +19,12 @@
 - **Oczywiste ruchy to nie dokładność:** decyzja z 1–2 dobrymi ruchami, które ludzie razem grają w
   ≥ 85% (wg partii i modelu albo samego modelu), albo w której Maia daje któremuś dobremu ruchowi
   ≥ 50% (ustawienie „oczywisty ruch”), nie liczy się już jako dokładny ruch ani trudny moment.
+- **Trudne linie bez powtórzeń jednej linii:** z jednego wspólnego początku (12 półruchów)
+  najwyżej 2 linie. W szukaniu 1098b3655b (francuska, 7.Be3) 8 z 10 najlepszych trudnych linii to
+  był ten sam wariant zatrutego pionka różniący się dopiero po 13. ruchu; teraz 18 → 12 linii.
+- **Podsumowanie budżetu:** gdy zaczynamy my, pokazuje też podział na nasze ruchy, a odpowiedzi
+  przeciwnika są podpisane „odpowiedzi po …” (dotąd wyglądało, jakby całe szukanie poszło w jeden
+  nasz ruch).
 - **Częste błędy przeciwnika są rozwijane dalej.** Dotąd po błędzie przeciwnika szukanie kończyło
   gałąź, więc w Traxlerze (szukanie 0ac445a131) 5.Nxf7 - grane w 40% partii, a wg Stockfisha błąd
   (+1,17 → 0,00) - dostało 0% budżetu, a 5.Bxf7+ 91%. Teraz błąd grany w ≥ 10% partii, po którym

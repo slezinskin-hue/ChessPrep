@@ -982,9 +982,14 @@ function statsLine(res) {
     parts.push(`kalibracja: ${what}` + (cal.kind !== "measured"
       ? ' <span class="muted" title="Ustawienia (⚙) → Kalibruj model: pomiar na partiach z Twojej bazy dla tego modelu i rankingu - dokładniejsza poprawka odsetka błędów">(dokładniej: ⚙ → Kalibruj model)</span>' : ""));
   }
+  const bm = st.budget_mine;
+  if (bm && bm.length > 1) {
+    parts.push("budżet na nasze ruchy: " + bm.slice(0, 8).map((b) =>
+      `<span title="${b.analysed} przeanalizowanych pozycji">${esc(b.san)} ${pctStr(b.share)}</span>`).join(", "));
+  }
   const bs = st.budget_split;
   if (bs && bs.length > 1) {
-    parts.push("budżet: " + bs.slice(0, 5).map((b) =>
+    parts.push((bs[0].after ? `odpowiedzi po ${esc(bs[0].after)}: ` : "budżet: ") + bs.slice(0, 5).map((b) =>
       `<span title="${pctStr(b.p)} partii, ${b.analysed} przeanalizowanych pozycji${b.target != null ? `, przydział budżetu ${pctStr(b.target)}` : ""}">${esc(b.san)} ${pctStr(b.p)}→${pctStr(b.share)}${b.target != null ? ` (cel ${pctStr(b.target)})` : ""}</span>`).join(", "));
   }
   const tl = st.telemetry;

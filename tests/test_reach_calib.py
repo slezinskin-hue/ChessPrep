@@ -621,6 +621,23 @@ def test_popular_mistake_is_followed():
     assert sr._through_mistake(c) and not sr._through_mistake(_play(sr, good, "e5"))
 
 
+def test_budget_mine_counts_our_root_moves():
+    sr, root = _searcher(color="white")          # zaczynamy my
+    a, b = _play(sr, root, "e4"), _play(sr, root, "d4")
+    for n in (root, a, b, _play(sr, a, "e5"), _play(sr, a, "c5")):
+        n.expanded = True
+    bm = sr._budget_mine()
+    assert [x["san"] for x in bm] == ["e4", "d4"] and bm[0]["analysed"] == 3 and bm[1]["analysed"] == 1
+
+
+def test_hard_lines_capped_by_common_prefix():
+    sr, _ = _searcher()
+    items = [{"node": type("N", (), {})(), "k": k} for k in ("a", "a", "a", "b")]
+    sr._family_key = lambda n, plies=4: next(i["k"] for i in items if i["node"] is n)
+    out = S._cap(items, lambda c: sr._family_key(c["node"], S.HARD_PREFIX_PLIES), S.HARD_PREFIX_QUOTA)
+    assert [c["k"] for c in out] == ["a", "a", "b"]
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

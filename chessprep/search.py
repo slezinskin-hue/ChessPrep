@@ -87,6 +87,8 @@ NARROW_MAX_GOOD_P = 0.85  # ... i ludzie razem grają je rzadziej niż tak częs
 DEEP_NARROW_BONUS = 3.0   # pogłębianie: priorytet = dojście × tyle za każdy dokładny ruch na drodze
 DEEP_REACH_FLOOR = 0.1    # ... nie schodzi niżej niż min_reach × tyle (pozycje praktycznie nieosiągalne)
 DEEP_EXTRA_PLIES = 6      # ... i najwyżej tyle półruchów poza najgłębsze miejsce zwykłego szukania
+HARD_PREFIX_PLIES = 12    # trudne linie: wspólny początek tej długości = ta sama linia ...
+HARD_PREFIX_QUOTA = 2     # ... i z niej najwyżej tyle wyników
 RESULT_REACH_FLOOR = 0.1  # wyniki z dojściem < min_reach × tyle: pułapki rzadkie najwyżej po kilka
                           # z rodziny, trudne linie wcale (zob. collect_traps, collect_hard_lines)
 POP_MIN_GAMES = 20     # tyle partii w naszej pozycji, żeby ocenić, jak często ludzie grają nasz ruch
@@ -1636,6 +1638,7 @@ class Searcher:
         self.stats_info = {"nodes": n_nodes, "transpositions": n_trans, "analysed": self.analysed,
                            "verified": ver, "calibration": self.calib.summary(),
                            "budget_split": self._budget_split(),
+                           "budget_mine": self._budget_mine(),
                            "calibration_points": [list(p) for p in self.calib.points],
                            "telemetry": self._telemetry(),
                            "elapsed": round(time.time() - self.t0)}
@@ -1667,30 +1670,50 @@ class Searcher:
                 "limits": sorted(self.limits_hit), "errors": self.errors[:10],
                 "engine_error": self.engine_error}
 
-    def _budget_split(self) -> list[dict]:
-        """Pierwsze ruchy przeciwnika: udział w partiach (p) i w przeanalizowanych pozycjach."""
-        opp = self.root if self.root.board.turn != self.side else None
-        if opp is None:  # zaczynamy my - bierzemy pozycję po naszym najlepszym ruchu
-            kids = sorted(self.root.children.values(), key=lambda c: -c.value)
-            opp = kids[0] if kids else None
-        if opp is None or not opp.children:
-            return []
+    def _count_under(self, top: Node) -> Counter:
+        """Ile przeanalizowanych pozycji leży pod każdym ruchem z pozycji ``top`` (po pierwszej drodze)."""
         cnt: Counter = Counter()
-        firsts = {c.id: u for u, c in opp.children.items()}
+        firsts = {c.id: u for u, c in top.children.items()}
         for n in self.nodes.values():
             if not n.expanded:
                 continue
             x = n
-            while x.parent is not None and x.parent is not opp:
+            while x.parent is not None and x.parent is not top:
                 x = x.parent
-            if x.parent is opp and x.id in firsts:
+            if x.parent is top and x.id in firsts:
                 cnt[firsts[x.id]] += 1
+        return cnt
+
+    def _budget_mine(self) -> list[dict]:
+        """Nasze pierwsze ruchy (gdy zaczynamy my): ile przeanalizowanych pozycji dostał każdy."""
+        r = self.root
+        if r.board.turn != self.side or len(r.children) < 2:
+            return []
+        cnt = self._count_under(r)
+        total = sum(cnt.values()) or 1
+        return [{"san": r.board.san(chess.Move.from_uci(u)), "analysed": cnt[u],
+                 "share": round(cnt[u] / total, 4)}
+                for u in sorted(r.children, key=lambda u: -cnt[u])]
+
+    def _budget_split(self) -> list[dict]:
+        """Pierwsze ruchy przeciwnika: udział w partiach (p) i w przeanalizowanych pozycjach.
+        Gdy zaczynamy my - odpowiedzi na nasz najlepszy ruch (pole ``after``)."""
+        opp = self.root if self.root.board.turn != self.side else None
+        after = None
+        if opp is None:  # zaczynamy my - bierzemy pozycję po naszym najlepszym ruchu
+            kids = sorted(self.root.children.values(), key=lambda c: -c.value)
+            opp = kids[0] if kids else None
+            after = opp.san if opp is not None else None
+        if opp is None or not opp.children:
+            return []
+        cnt = self._count_under(opp)
         total = sum(cnt.values()) or 1
         out = []
         for u, c in sorted(opp.children.items(), key=lambda kv: -opp.edge_p.get(kv[0], 0)):
             out.append({"san": opp.board.san(chess.Move.from_uci(u)), "p": round(opp.edge_p.get(u, 0), 4),
                         "analysed": cnt[u], "share": round(cnt[u] / total, 4),
-                        "target": round(max(c.share, 0.0) / max(opp.share, 1e-12), 4)})
+                        "target": round(max(c.share, 0.0) / max(opp.share, 1e-12), 4),
+                        **({"after": after} if after else {})})
         return out
 
     # ------------------------------------------------------------ wyniki: pułapki
@@ -1800,8 +1823,11 @@ class Searcher:
                 seen.add(key)
                 dedup.append(c)
         dedup = [c for c in dedup if c["score"] > 0]
-        return _cap(_diversify(dedup, lambda c: tuple(x.id for x in c["moments"][:2]), 2),
-                    lambda c: tuple(x.id for x in c["moments"][:3]), 3)
+        out = _cap(_diversify(dedup, lambda c: tuple(x.id for x in c["moments"][:2]), 2),
+                   lambda c: tuple(x.id for x in c["moments"][:3]), 3)
+        # z jednego wspólnego początku linii najwyżej HARD_PREFIX_QUOTA linii: długie wymuszone
+        # warianty (np. zatruty pionek) mają w każdej końcówce inne momenty, ale to jedna linia
+        return _cap(out, lambda c: self._family_key(c["node"], HARD_PREFIX_PLIES), HARD_PREFIX_QUOTA)
 
     # ------------------------------------------------------------ wyniki: nowinki
     def _follow_value(self, n: Node, plies: int = 5) -> float:
