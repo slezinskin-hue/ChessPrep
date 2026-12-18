@@ -135,7 +135,10 @@ def _novelty(root, n: dict, color: str, num: int) -> None:
         return
     end.nags.add(146)  # N - nowinka
     end.nags.add(chess.pgn.NAG_SPECULATIVE_MOVE)
-    games = "nigdy nie grane" if n.get("games") == 0 else f"grane {n.get('games')}×"
+    if n.get("games_lt"):  # ruch spoza obciętej listy explorera - rzadki, ale nie TN
+        games = f"grane rzadziej niż {n['games_lt']}×"
+    else:
+        games = "nigdy nie grane" if n.get("games") == 0 else f"grane {n.get('games')}×"
     _add_comment(end, f"NOWINKA: {games} na {n.get('parent_games') or 0} partii; ocena "
                       f"{_fmt(n.get('eval'), color)}, najlepszy ruch silnika {n.get('best_san') or '?'} "
                       f"{_fmt(n.get('best_cp'), color)}.")

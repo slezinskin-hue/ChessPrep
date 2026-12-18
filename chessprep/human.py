@@ -10,8 +10,16 @@ Oba modele przewidują, jaki ruch zagra człowiek o danym rankingu.
   z Hugging Face do ``models/maia3``. Instalacja (osobno, z repozytorium autorów):
   ``.venv\\Scripts\\python -m pip install git+https://github.com/CSSLab/maia3.git``
 
+* **DSC-23M** (pakiet ``chessds_dsc``, ChessDS 2026, kod GPL-3.0, wagi CC BY 4.0) - Chessformer
+  dostrojony na klasycznych partiach OTB graczy 2400+ (60,6% trafień vs 57,6% Mai-3 79M w tej
+  grupie). Opcja do przygotowania partii klasycznych przeciw silnym graczom. Używamy tylko jego
+  rozkładu ruchów (nigdy głowy WDL); ranking ten sam dla obu stron, tempo "classical", FIDE.
+  Wagi (~90 MB) pobierają się do ``models/dsc`` dopiero przy pierwszym użyciu. Instalacja:
+  ``.venv\\Scripts\\python -m pip install "git+https://github.com/ChessDS/chessds-dsc.git@v1"``
+
 Wybór modelu: ``human_model`` w konfiguracji: "auto" (najlepsza dostępna: Maia-3 79M, jeśli
-Maia-3 jest zainstalowana, inaczej Maia-2), "maia2", "maia3-5m", "maia3-23m", "maia3-79m".
+Maia-3 jest zainstalowana, inaczej Maia-2), "maia2", "maia3-5m", "maia3-23m", "maia3-79m",
+"dsc-23m" (tylko na wyraźny wybór - "auto" go nie wybiera).
 Gdy większego modelu Mai-3 nie da się załadować (np. brak sieci przy pierwszym pobraniu wag),
 program próbuje kolejno mniejszych (79M → 23M → 5M), a na końcu Mai-2.
 """
@@ -27,7 +35,10 @@ from .config import CONFIG, ROOT
 MAIA_MIN, MAIA_MAX = 1100, 2000       # Maia-2
 MAIA3_MIN, MAIA3_MAX = 600, 2600      # Maia-3 (zakres danych treningowych)
 MODELS = {"maia2": "Maia-2", "maia3-5m": "Maia-3 (5M)", "maia3-23m": "Maia-3 (23M)",
-          "maia3-79m": "Maia-3 (79M)"}
+          "maia3-79m": "Maia-3 (79M)", "dsc-23m": "DSC-23M (klasyczne OTB 2400+)"}
+DSC_MIN, DSC_MAX = 1000, 2900          # DSC: ranking FIDE; poniżej ~2200 model jest niesprawdzony
+DSC_INSTALL = '.venv\\Scripts\\python -m pip install "git+https://github.com/ChessDS/chessds-dsc.git@v1"'
+
 BEST_MODEL = "maia3-79m"                       # "auto" = najlepszy dostępny model
 MAIA3_CHAIN = ["maia3-79m", "maia3-23m", "maia3-5m"]  # kolejność zastępstw, gdy model się nie ładuje
 
@@ -36,6 +47,14 @@ def maia3_installed() -> bool:
     try:
         import importlib.util
         return importlib.util.find_spec("maia3") is not None
+    except Exception:
+        return False
+
+
+def dsc_installed() -> bool:
+    try:
+        import importlib.util
+        return importlib.util.find_spec("chessds_dsc") is not None
     except Exception:
         return False
 
@@ -300,6 +319,113 @@ class Maia3:
         return hit
 
 
+class DSC:
+    """DSC-23M (pakiet ``chessds_dsc``): tylko rozkład ruchów (polityka), nigdy WDL.
+
+    Ranking: ten sam dla obu graczy (średnia po kilku punktach z zakresu, jak przy Mai), tempo
+    "classical", system FIDE (na tym model był dostrajany). Historia pozycji: odtwarzamy ruchy
+    z ``history`` (do 7 poprzednich pozycji), żeby model widział, skąd przyszła pozycja.
+    Gdy model się nie ładuje (brak pakietu, sieci przy pierwszym pobraniu wag), zapytania
+    obsługuje Maia (najlepsza dostępna), a błąd zostaje w ``error``."""
+
+    rating_range = (DSC_MIN, DSC_MAX)
+
+    def __init__(self, name: str = "dsc-23m"):
+        self._name = name
+        self._model = None
+        self._lock = threading.Lock()
+        self._cache = _Cache()
+        self.error: str | None = None
+        self.fallback = None
+
+    @property
+    def name(self) -> str:
+        return self.fallback.name if self.fallback is not None else self._name
+
+    @property
+    def label(self) -> str:
+        if self.fallback is not None:
+            return f"{self.fallback.label} (zamiast {MODELS.get(self._name, self._name)}, który się nie ładuje)"
+        return MODELS.get(self._name, self._name)
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None or (self.fallback is not None and self.fallback.loaded)
+
+    def load(self) -> bool:
+        if self._model is not None:
+            return True
+        if self.fallback is not None:
+            return self.fallback.load()
+        with self._lock:
+            if self._model is not None:
+                return True
+            try:
+                import torch
+                from chessds_dsc import DSC as _DSC
+                torch.set_num_threads(2)
+                cache = ROOT / "models" / "dsc"
+                cache.mkdir(parents=True, exist_ok=True)
+                try:  # najpierw z dysku, bez sieci
+                    self._model = _DSC.load(self._name, device="cpu", cache_dir=str(cache), local_files_only=True)
+                except Exception:  # noqa: BLE001 - jeszcze nie pobrane
+                    self._model = _DSC.load(self._name, device="cpu", cache_dir=str(cache))
+            except BaseException as exc:  # noqa: BLE001
+                self.error = f"{type(exc).__name__}: {exc}"
+                print(f"[dsc] Nie udało się załadować {self._name}: {self.error} - używam Mai")
+                self.fallback = Maia3(BEST_MODEL) if maia3_installed() else Maia()
+        if self.fallback is not None:
+            return self.fallback.load()
+        return True
+
+    @staticmethod
+    def _with_history(board: chess.Board, history: list[chess.Board] | None) -> chess.Board:
+        """Plansza z ruchami prowadzącymi do ``board`` (z kolejnych pozycji ``history``)."""
+        hist = list(history or [])[-7:]
+        if not hist:
+            return board.copy(stack=False)
+        b = hist[0].copy(stack=False)
+        for nxt in hist[1:] + [board]:
+            key = nxt.epd()
+            found = False
+            for m in list(b.legal_moves):
+                b.push(m)
+                if b.epd() == key:
+                    found = True
+                    break
+                b.pop()
+            if not found:  # historia nie prowadzi do pozycji - bez historii
+                return board.copy(stack=False)
+        return b
+
+    def probs(self, board: chess.Board, elo_min: int, elo_max: int,
+              history: list[chess.Board] | None = None) -> dict[str, float]:
+        if board.is_game_over() or not self.load():
+            return {}
+        if self.fallback is not None:
+            return self.fallback.probs(board, elo_min, elo_max, history)
+        elos = _sample_elos(elo_min, elo_max, DSC_MIN, DSC_MAX)
+        hk = tuple(b.epd() for b in (history or [])[-7:])
+        key = (board.epd(), tuple(elos), hk)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        from chessds_dsc.predictor import PositionInput
+        b = self._with_history(board, history)
+        items = [PositionInput(b, white_elo=e, black_elo=e, time_control="classical", rating_system="fide")
+                 for e in elos]
+        with self._lock:
+            preds = self._model.predict_batch(items)
+        out: dict[str, float] = {}
+        for p in preds:
+            for u, v in p.moves.items():  # tylko polityka - p.wdl celowo pomijamy
+                out[u] = out.get(u, 0.0) + v / len(preds)
+        s = sum(out.values()) or 1.0
+        out = {u: v / s for u, v in sorted(out.items(), key=lambda kv: -kv[1])}
+        self._cache.put(key, out)
+        return out
+
+
 _shared = None
 _shared_name: str | None = None
 
@@ -310,6 +436,8 @@ def resolve_name(name: str | None = None) -> str:
         return BEST_MODEL if maia3_installed() else "maia2"
     if name.startswith("maia3") and not maia3_installed():
         return "maia2"
+    if name.startswith("dsc") and not dsc_installed():
+        return BEST_MODEL if maia3_installed() else "maia2"
     return name if name in MODELS else "maia2"
 
 
@@ -318,7 +446,7 @@ def shared():
     global _shared, _shared_name
     name = resolve_name()
     if _shared is None or _shared_name != name:
-        _shared = Maia() if name == "maia2" else Maia3(name)
+        _shared = Maia() if name == "maia2" else DSC(name) if name.startswith("dsc") else Maia3(name)
         _shared_name = name
     return _shared
 

@@ -141,6 +141,10 @@ Możesz też dwukrotnie kliknąć `ChessPrep.bat`. Jeśli program nie znajdzie s
    * **Dodaj do kolejki** – kolejne szukanie ruszy, gdy skończy się bieżące (w kolejności dodania;
      ✕ przy pozycji w kolejce ją usuwa).
    Opcjonalnie w sekcji **Przeciwnik** wczytaj partie gracza i wybierz go w „Szukaj pod przeciwnika”.
+   **Zestaw** nad „Zaawansowanymi” wypełnia pola gotowymi wartościami: *Szybki przegląd* (300 pozycji,
+   gł. 16), *Noc* (do 7:00, gł. 20, weryfikacja 24), *Pod przeciwnika* (więcej jego odpowiedzi),
+   *Linie główne* (2 najlepsze ruchy, 30% budżetu na pogłębianie dokładnych linii). Pola można potem
+   zmieniać. W trakcie szukania obok pozostałego czasu widać „+ weryfikacja ~X min”.
 3. **Przeglądaj wyniki** w zakładkach *Pułapki*, *Trudne linie*, *Nowinki* i *Drzewo*:
    * kliknięcie karty ustawia pozycję na szachownicy ze strzałkami (czerwone = błędy przeciwnika,
      zielone = dobre odpowiedzi),
@@ -149,8 +153,33 @@ Możesz też dwukrotnie kliknąć `ChessPrep.bat`. Jeśli program nie znajdzie s
    * **Kolejność**: *rodzinami* (domyślnie) albo *od najlepszych*; rodziny można zwijać,
    * **szukaj głębiej** przy rodzinie uruchamia nowe wyszukiwanie od jej pozycji, z tymi samymi
      ustawieniami,
-   * **☆ / ✎** to gwiazdka do repertuaru i notatka. **Pokaż** filtruje listę.
-4. Wyszukiwania zapisują się same. Wracasz do nich z listy w nagłówku „Wyniki”, a zamykasz je
+   * **☆ / ✎** to gwiazdka do repertuaru i notatka. **Pokaż** filtruje listę,
+   * karta pułapki pokazuje główną liczbę – **pkt / 100 partii** – oraz dojście, błąd i ocenę po
+     karze; siła, zysk, koszt, ukrycie i liczba partii są w **Szczegółach**,
+   * **Mapa budżetu** (nad pułapkami) porównuje udział każdej rodziny wariantów (4 półruchy) w
+     przeanalizowanych pozycjach z szansą dojścia; ⚠ = rodzina zabrała ponad 5× więcej, niż wynika
+     z dojścia. Przy rodzinach widać nazwę debiutu (ECO) z zapamiętanych odpowiedzi Lichess,
+   * nowinka oznaczona **< N partii** to ruch spoza obciętej listy explorera Lichess – grany rzadziej
+     niż najrzadszy ruch z listy (może nawet nigdy), a nie pewne TN,
+   * *Drzewo* rysuje gałęzie dopiero po rozwinięciu (szybkie także przy ~20 tys. pozycji),
+   * na kartach pułapek są **motywy kary** (widełki, związanie, odsłonięcie, mat…) z filtrem
+     „Motyw kary” oraz przycisk **czy karę widać?** – czy kara jest widoczna od razu, czy trzeba ją
+     zapamiętać,
+   * zakładka **Przygotowanie** ma tabelę *praktycznie vs silnik* (Twoje ruchy: ocena, wynik vs ludzie,
+     pułapki, budżet), **dossier przeciwnika** (gdzie dochodzi, gdzie wychodzi z teorii, gdzie się
+     mylił – punkty startu dodasz do kolejki jednym kliknięciem), import **bazy zadań Lichess**
+     (plik `lichess_db_puzzle.csv.zst` z <https://database.lichess.org> pobierasz sam; potem karty
+     pułapek pokazują, czy ten błąd zaczyna prawdziwe zadanie) i opis modelu **DSC-23M**.
+4. **Obciążenie komputera** (zakładka *Obciążenie*): program odczytuje procesor, wątki i RAM.
+   Wybierz *Maksymalne* (np. na noc: wszystkie wątki, kilka procesów silnika po ~6 wątków),
+   *Średnie* (połowa wątków, komputer zostaje używalny), *Niskie* (1 proces, niższy priorytet) albo
+   *Własne ustawienia* (procesy, wątki na proces, pamięć Hash, priorytet). Kilka procesów liczy kilka
+   pozycji naraz i daje wyraźnie więcej pozycji na godzinę niż jeden proces na wszystkich wątkach.
+   Zmiana działa od następnego szukania.
+5. Gdy pliki programu zmienią się w trakcie pracy (np. po aktualizacji), pojawia się pasek
+   „Kod programu się zmienił – uruchom program ponownie”. Wersja kodu, którym policzono szukanie,
+   jest w podsumowaniu wyników („kod …”).
+6. Wyszukiwania zapisują się same. Wracasz do nich z listy w nagłówku „Wyniki”, a zamykasz je
    przyciskiem **✕ Zamknij**.
 
 ## Ustawienia wyszukiwania

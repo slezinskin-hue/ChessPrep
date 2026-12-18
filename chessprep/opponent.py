@@ -7,6 +7,17 @@ półruchów), ile razy do niej doszedł, jakie ruchy grał i jaki miał po nich
 W szukaniu (``search.HumanPolicy``) jego własne ruchy mieszamy z ogólnym modelem:
 waga jego statystyk = n / (n + 3), gdzie n to liczba jego partii z tą pozycją.
 
+Filtry przy wczytywaniu: tempo partii (``speeds``: bullet/blitz/rapid/classical/correspondence,
+rozpoznawane z nagłówka TimeControl albo z API), data od (``since``, "RRRR-MM") i waga świeżości:
+partia sprzed ``half_life`` dni liczy się w rozkładzie ruchów (``Book.dist``) w połowie. Liczby
+partii (n, "wpadł N×") zostają prawdziwe, bez wag.
+
+Książka (format 2) ma też ``against``: ruchy grane PRZECIW przeciwnikowi (pozycje, w których był
+na ruchu jego rywal) - z nich da się odtworzyć drogi od pozycji startowej (dossier przeciwnika).
+
+Źródło "lichess_explorer": zamiast pobierać tysiące partii pytamy explorer Lichess
+(``/player``) o drzewo debiutów gracza (tylko pierwsze ``EXPLORER_PLIES`` półruchów).
+
 Książki zapisują się w ``data/opponents/<źródło>-<nick>.json``.
 """
 from __future__ import annotations
@@ -27,7 +38,60 @@ from .config import CONFIG, DATA_DIR
 DIR = DATA_DIR / "opponents"
 MAX_PLIES = 40
 HEADERS = {"User-Agent": "ChessPrep (github.com/slezinskin-hue/ChessPrep)"}
-SOURCES = {"lichess": "Lichess", "chesscom": "chess.com", "local": "baza lokalna"}
+SOURCES = {"lichess": "Lichess", "chesscom": "chess.com", "local": "baza lokalna",
+           "lichess_explorer": "Lichess (explorer)"}
+SPEEDS = ["bullet", "blitz", "rapid", "classical", "correspondence"]
+HALF_LIFE = 365          # dni: domyślna waga świeżości (partia sprzed roku = pół partii)
+EXPLORER_PLIES = 16      # explorer /player: tyle półruchów drzewa debiutów
+EXPLORER_QUERIES = 120   # najwyżej tyle zapytań na kolor
+EXPLORER_MIN_GAMES = 2   # gałęzie z mniejszą liczbą partii pomijamy
+
+
+def speed_of(tc: str | None) -> str | None:
+    """Tempo z nagłówka TimeControl ("180+2", "600", "1/86400", "-") wg progów Lichess
+    (szacowany czas = baza + 40 × dodatek); None = nie wiadomo."""
+    if not tc or tc in ("?", ""):
+        return None
+    if tc == "-" or tc.startswith("1/"):
+        return "correspondence"
+    m = re.match(r"^(\d+)(?:\+(\d+))?", tc.split(":")[0])
+    if not m:
+        return None
+    est = int(m.group(1)) + 40 * int(m.group(2) or 0)
+    if est < 180:
+        return "bullet"
+    if est < 480:
+        return "blitz"
+    if est < 1500:
+        return "rapid"
+    return "classical"
+
+
+def game_date(headers) -> time.struct_time | None:
+    for k in ("UTCDate", "Date", "EndDate"):
+        v = headers.get(k, "")
+        m = re.match(r"^(\d{4})\.(\d{2})\.(\d{2})", v)
+        if m and "?" not in v[:10]:
+            try:
+                return time.strptime(m.group(0), "%Y.%m.%d")
+            except ValueError:
+                continue
+    return None
+
+
+def recency_weight(date: time.struct_time | None, half_life: float, now: float | None = None) -> float:
+    if not half_life or date is None:
+        return 1.0
+    age = max(0.0, ((now or time.time()) - time.mktime(date)) / 86400)
+    return 0.5 ** (age / half_life)
+
+
+def _since_ok(date: time.struct_time | None, since: str | None) -> bool:
+    """``since`` = "RRRR-MM" albo "RRRR"; partie bez daty zostają."""
+    if not since or date is None:
+        return True
+    y, _, mth = since.partition("-")
+    return (date.tm_year, date.tm_mon) >= (int(y), int(mth or 1))
 
 
 def _slug(name: str) -> str:
@@ -56,9 +120,10 @@ def _path(key: str) -> Path:
 class Book:
     """Pozycje, w których przeciwnik był na ruchu: epd -> [n, {uci: [ile, suma wyników]}]."""
 
-    def __init__(self, meta: dict, positions: dict):
+    def __init__(self, meta: dict, positions: dict, against: dict | None = None):
         self.meta = meta
         self.pos = positions
+        self._against = against or {}
 
     @property
     def key(self) -> str:
@@ -68,12 +133,19 @@ class Book:
         e = self.pos.get(board.epd())
         return (e[0], e[1]) if e else (0, {})
 
+    @property
+    def against(self) -> dict:
+        """Ruchy rywali przeciwnika: epd -> {uci: ile} (puste w starych książkach)."""
+        return self._against
+
     def dist(self, board: chess.Board) -> tuple[int, dict[str, float]]:
+        """Rozkład jego ruchów; z wagą świeżości (3. pole), gdy książka ją ma."""
         n, moves = self.at(board)
-        tot = sum(m[0] for m in moves.values())
+        w = {u: (m[2] if len(m) > 2 else m[0]) for u, m in moves.items()}
+        tot = sum(w.values())
         if not tot:
             return n, {}
-        return n, {u: m[0] / tot for u, m in moves.items()}
+        return n, {u: v / tot for u, v in w.items()}
 
     def info(self, board: chess.Board, bad: set[str] | None = None) -> dict | None:
         """Co przeciwnik robił w tej pozycji (do karty pułapki)."""
@@ -93,7 +165,8 @@ class Book:
         return out
 
 
-def _add_game(pos: dict, game: chess.pgn.Game, color: chess.Color) -> bool:
+def _add_game(pos: dict, game: chess.pgn.Game, color: chess.Color, weight: float = 1.0,
+              against: dict | None = None) -> bool:
     res = game.headers.get("Result", "*")
     score = {"1-0": 1.0, "0-1": 0.0, "1/2-1/2": 0.5}.get(res)
     if score is not None and color == chess.BLACK:
@@ -107,9 +180,13 @@ def _add_game(pos: dict, game: chess.pgn.Game, color: chess.Color) -> bool:
         if board.turn == color:
             e = pos.setdefault(board.epd(), [0, {}])
             e[0] += 1
-            m = e[1].setdefault(mv.uci(), [0, 0.0])
+            m = e[1].setdefault(mv.uci(), [0, 0.0, 0.0])
             m[0] += 1
             m[1] += score if score is not None else 0.5
+            m[2] = round(m[2] + weight, 4)
+        elif against is not None:
+            a = against.setdefault(board.epd(), {})
+            a[mv.uci()] = a.get(mv.uci(), 0) + 1
         board.push(mv)
     return True
 
@@ -150,7 +227,7 @@ class Loader:
         if b is None and _path(key).exists():
             try:
                 d = json.loads(_path(key).read_text(encoding="utf-8"))
-                b = Book(d["meta"], d["positions"])
+                b = Book(d["meta"], d["positions"], d.get("against"))
                 self._books[key] = b
             except (OSError, json.JSONDecodeError, KeyError):
                 return None
@@ -169,9 +246,18 @@ class Loader:
                 "error": self.error, "last": self.get(self.last_key).meta if self.last_key and self.get(self.last_key) else None}
 
     # -------------------------------------------------- wczytywanie
-    def start(self, source: str, name: str, max_games: int = 2000) -> None:
+    def start(self, source: str, name: str, max_games: int = 2000, speeds: list[str] | None = None,
+              since: str | None = None, half_life: float | None = HALF_LIFE) -> None:
+        """``speeds`` - tylko te tempa (None = wszystkie); ``since`` - "RRRR-MM" (od tego miesiąca);
+        ``half_life`` - dni, po których partia waży połowę (0/None = bez wagi)."""
         if source not in SOURCES:
             raise ValueError("Nieznane źródło")
+        speeds = [x for x in (speeds or []) if x in SPEEDS] or None
+        if speeds and len(speeds) == len(SPEEDS):
+            speeds = None
+        if since and not re.match(r"^\d{4}(-\d{2})?$", since):
+            raise ValueError("Data od: RRRR albo RRRR-MM")
+        flt = {"speeds": speeds, "since": since or None, "half_life": float(half_life or 0)}
         name = name.strip()
         if not name:
             raise ValueError("Podaj nick albo nazwisko gracza")
@@ -180,30 +266,47 @@ class Loader:
                 raise RuntimeError("Trwa wczytywanie innego gracza")
             self.running, self.progress, self.error = True, 0.0, None
             self.message = "start…"
-        threading.Thread(target=self._run, args=(source, name, max_games), daemon=True).start()
+        threading.Thread(target=self._run, args=(source, name, max_games, flt), daemon=True).start()
 
-    def _run(self, source: str, name: str, max_games: int) -> None:
+    def _run(self, source: str, name: str, max_games: int, flt: dict | None = None) -> None:
+        flt = flt or {"speeds": None, "since": None, "half_life": 0.0}
         pos: dict = {}
+        against: dict = {}
         counts = {"white": 0, "black": 0}
+        skipped = 0
         try:
-            games = {"lichess": self._lichess, "chesscom": self._chesscom, "local": self._local}[source](name, max_games)
-            target = _norm(name)
-            for g in games:
-                w, b = _norm(g.headers.get("White", "")), _norm(g.headers.get("Black", ""))
-                color = chess.WHITE if w == target else chess.BLACK if b == target else None
-                if color is None:
-                    continue
-                if _add_game(pos, g, color):
-                    counts["white" if color == chess.WHITE else "black"] += 1
+            if source == "lichess_explorer":
+                counts = self._explorer_book(name, flt, pos, against)
+            else:
+                self._flt = flt
+                games = {"lichess": self._lichess, "chesscom": self._chesscom, "local": self._local}[source](name, max_games)
+                target = _norm(name)
+                now = time.time()
+                for g in games:
+                    w, b = _norm(g.headers.get("White", "")), _norm(g.headers.get("Black", ""))
+                    color = chess.WHITE if w == target else chess.BLACK if b == target else None
+                    if color is None:
+                        continue
+                    date = game_date(g.headers)
+                    sp = speed_of(g.headers.get("TimeControl"))
+                    if (flt["speeds"] and sp is not None and sp not in flt["speeds"]) or not _since_ok(date, flt["since"]):
+                        skipped += 1
+                        continue
+                    if _add_game(pos, g, color, recency_weight(date, flt["half_life"], now), against):
+                        counts["white" if color == chess.WHITE else "black"] += 1
             total = counts["white"] + counts["black"]
             if not total:
-                raise RuntimeError("Nie znaleziono partii tego gracza")
+                raise RuntimeError("Nie znaleziono partii tego gracza" + (" (z wybranymi filtrami)" if skipped else ""))
             key = book_key(source, name)
             meta = {"key": key, "source": source, "source_label": SOURCES[source], "name": name,
-                    "games": total, **counts, "positions": len(pos), "date": time.strftime("%Y-%m-%d %H:%M")}
+                    "games": total, **counts, "positions": len(pos), "date": time.strftime("%Y-%m-%d %H:%M"),
+                    "speeds": flt["speeds"], "since": flt["since"], "half_life": flt["half_life"],
+                    "skipped": skipped, "format": 2}
             DIR.mkdir(parents=True, exist_ok=True)
-            _path(key).write_text(json.dumps({"meta": meta, "positions": pos}), encoding="utf-8")
-            self._books[key] = Book(meta, pos)
+            tmp = _path(key).with_suffix(".tmp")
+            tmp.write_text(json.dumps({"meta": meta, "positions": pos, "against": against}), encoding="utf-8")
+            tmp.replace(_path(key))
+            self._books[key] = Book(meta, pos, against)
             self.last_key = key
             self.message = f"Wczytano {total} partii ({counts['white']} białymi, {counts['black']} czarnymi)"
         except Exception as exc:
@@ -231,8 +334,12 @@ class Loader:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         url = f"https://lichess.org/api/games/user/{requests.utils.quote(name)}"
+        flt = getattr(self, "_flt", None) or {}
         params = {"max": max_games, "moves": "true", "tags": "true", "clocks": "false", "evals": "false",
-                  "opening": "false", "perfType": "bullet,blitz,rapid,classical,correspondence"}
+                  "opening": "false", "perfType": ",".join(flt.get("speeds") or SPEEDS)}
+        if flt.get("since"):
+            y, _, mth = flt["since"].partition("-")
+            params["since"] = int(time.mktime((int(y), int(mth or 1), 1, 0, 0, 0, 0, 0, -1)) * 1000)
         self.message = "pobieram partie z Lichess…"
         with requests.get(url, params=params, headers=headers, stream=True, timeout=(10, 60)) as r:
             if r.status_code == 404:
@@ -261,6 +368,12 @@ class Loader:
         if r.status_code != 200:
             raise RuntimeError(f"chess.com HTTP {r.status_code}")
         archives = r.json().get("archives", [])[::-1]  # od najnowszych
+        flt = getattr(self, "_flt", None) or {}
+        if flt.get("since"):  # adresy archiwów kończą się na /RRRR/MM
+            y, _, mth = flt["since"].partition("-")
+            lim = (int(y), int(mth or 1))
+            archives = [a for a in archives if tuple(int(x) for x in a.rstrip("/").split("/")[-2:]) >= lim]
+        tc_map = {"daily": "correspondence"}
         n = 0
         for i, url in enumerate(archives):
             if n >= max_games:
@@ -272,6 +385,9 @@ class Loader:
                 continue
             for g in rr.json().get("games", []):
                 if g.get("rules") != "chess" or not g.get("pgn"):
+                    continue
+                tc = tc_map.get(g.get("time_class"), g.get("time_class"))
+                if flt.get("speeds") and tc and tc not in flt["speeds"]:
                     continue
                 for game in self._read_pgns(g["pgn"]):
                     n += 1
@@ -316,6 +432,62 @@ class Loader:
                 buf.append(line)
             if match and buf:
                 yield from self._read_pgns("".join(buf))
+
+
+    def _explorer_book(self, name: str, flt: dict, pos: dict, against: dict) -> dict:
+        """Drzewo debiutów gracza z explorera Lichess (/player), dla obu kolorów: od najczęstszych
+        gałęzi, najwyżej ``EXPLORER_QUERIES`` zapytań na kolor. Wagi świeżości tu nie ma
+        (explorer daje tylko sumy) - zamiast niej filtr ``since``."""
+        import heapq
+
+        from . import explorer as explorer_mod
+        lx = explorer_mod.shared().lichess
+        if not lx.enabled:
+            raise RuntimeError("Explorer Lichess wymaga tokenu (Ustawienia)")
+        counts = {"white": 0, "black": 0}
+        for ci, color in enumerate((chess.WHITE, chess.BLACK)):
+            cname = "white" if color == chess.WHITE else "black"
+            heap = [(0, 0, [])]  # (-liczba partii, licznik, droga UCI)
+            seen: set[str] = set()
+            q = 0
+            tick = 0
+            while heap and q < EXPLORER_QUERIES:
+                _, _, path = heapq.heappop(heap)
+                board = chess.Board()
+                for u in path:
+                    board.push_uci(u)
+                epd = board.epd()
+                if epd in seen:
+                    continue
+                seen.add(epd)
+                q += 1
+                self.message = f"explorer Lichess: {cname}, zapytanie {q}/{EXPLORER_QUERIES}…"
+                self.progress = min(0.99, (ci + q / EXPLORER_QUERIES) / 2)
+                data = lx.player(name, cname, path, flt.get("speeds"), flt.get("since"))
+                if data is None:
+                    if q == 1:
+                        raise RuntimeError(lx.error or "Explorer Lichess nie odpowiada")
+                    continue
+                total = data.get("white", 0) + data.get("draws", 0) + data.get("black", 0)
+                if not path:
+                    counts[cname] = total
+                mine = board.turn == color
+                for m in data.get("moves", []):
+                    n = m.get("white", 0) + m.get("draws", 0) + m.get("black", 0)
+                    if not n:
+                        continue
+                    uci = explorer_mod._norm_uci(board, m["uci"])
+                    if mine:
+                        e = pos.setdefault(epd, [0, {}])
+                        e[0] = total
+                        wins = m.get("white", 0) if color == chess.WHITE else m.get("black", 0)
+                        e[1][uci] = [n, wins + 0.5 * m.get("draws", 0), float(n)]
+                    else:
+                        against.setdefault(epd, {})[uci] = n
+                    if len(path) + 1 < EXPLORER_PLIES and n >= EXPLORER_MIN_GAMES:
+                        tick += 1
+                        heapq.heappush(heap, (-n, tick, path + [uci]))
+        return counts
 
 
 _shared: Loader | None = None

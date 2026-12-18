@@ -268,6 +268,55 @@ function updateModeUI() {
   $("#lbl-deadline").classList.toggle("hidden", !time);
 }
 
+// ------------------------------------------------------------------ gotowe zestawy ustawień
+// Wypełniają pola formularza (kolor, ocenę, ranking i pozycję zostawiają); wszystko dalej można zmieniać.
+// Wartości wokół domyślnych z SearchParams (search.py): depth 16, verify 21, kandydaci 4, odpowiedzi 4, pokrycie 0,85.
+const PRESETS = {
+  quick: {
+    info: "Szybki przegląd: 300 pozycji, silnik gł. 16 – kilkanaście minut, żeby zobaczyć, czy linia ma potencjał.",
+    mode: "budget",
+    values: { "#p-budget": 300, "#p-plies": 12, "#p-depth": 16, "#p-depth-min": 14, "#p-vdepth": 20, "#p-vmin": 10,
+      "#p-cands": 3, "#p-replies": 4, "#p-cover": 0.85, "#p-drop": 1.2, "#p-prec-share": 10, "#p-prec-boost": 1.5, "#p-spread": 0.7 },
+    checks: { "#p-extra-shallow": true },
+  },
+  night: {
+    info: "Noc: szukanie do 7:00 na gł. 20 (weryfikacja 24), szersze drzewo i dłuższe warianty – zostaw komputer włączony.",
+    mode: "time", deadline: "07:00",
+    values: { "#p-plies": 16, "#p-depth": 20, "#p-depth-min": 16, "#p-vdepth": 24, "#p-vmin": 0,
+      "#p-cands": 4, "#p-replies": 4, "#p-cover": 0.85, "#p-drop": 1.2, "#p-prec-share": 15, "#p-prec-boost": 1.5, "#p-spread": 0.7 },
+    checks: { "#p-extra-shallow": true },
+  },
+  opp: {
+    info: "Pod przeciwnika: więcej jego odpowiedzi (6, pokrycie 95%) i rzadsze dojścia – wybierz przeciwnika w sekcji „Przeciwnik” (jego własne ruchy mają pierwszeństwo przed statystykami).",
+    values: { "#p-plies": 14, "#p-depth": 18, "#p-depth-min": 14, "#p-vdepth": 22, "#p-cands": 3, "#p-replies": 6, "#p-cover": 0.95,
+      "#p-min-reach": 0.1, "#p-spread": 0.8, "#p-prec-share": 10 },
+    selects: { "#p-lsource": "players" },
+    open: "#opp-box",
+  },
+  main: {
+    info: "Linie główne: tylko 2 najlepsze ruchy silnika (strata ≤ 0,3), długie warianty i 30% budżetu na pogłębianie linii, w których przeciwnik musi grać dokładnie.",
+    values: { "#p-plies": 20, "#p-depth": 18, "#p-depth-min": 16, "#p-vdepth": 22, "#p-cands": 2, "#p-replies": 3, "#p-cover": 0.85,
+      "#p-drop": 0.3, "#p-prec-share": 30, "#p-prec-boost": 2, "#p-hard-err": 20, "#p-spread": 0.7 },
+  },
+};
+
+function applyPreset(name) {
+  const pr = PRESETS[name];
+  if (!pr) return;
+  for (const [sel, v] of Object.entries(pr.values || {})) $(sel).value = v;
+  for (const [sel, v] of Object.entries(pr.checks || {})) $(sel).checked = v;
+  for (const [sel, v] of Object.entries(pr.selects || {})) $(sel).value = v;
+  if (pr.mode) $("#p-mode").value = pr.mode;
+  if (pr.deadline) $("#p-deadline").value = pr.deadline;
+  updateModeUI();
+  if (pr.open) $(pr.open).open = true;
+  $$("[data-preset]").forEach((b) => b.classList.toggle("primary", b.dataset.preset === name));
+  $("#preset-info").textContent = pr.info + " Ustawienia są w „Zaawansowanych” – można je zmienić.";
+  $("#preset-info").classList.remove("hidden");
+}
+
+$$("[data-preset]").forEach((b) => (b.onclick = () => applyPreset(b.dataset.preset)));
+
 function searchParams() {
   const color = $("#p-color").value;
   const v = +$("#p-eval").value;
@@ -395,10 +444,36 @@ function setJobButtons(running, partial) {
   $("#btn-search").textContent = running ? "Dodaj do kolejki" : "Szukaj";
 }
 
+// Odpytywanie trwającego szukania. Pojedynczy błąd (np. serwer zajęty zapisem dużego drzewa)
+// nie przerywa odpytywania: ponawiamy z rosnącą przerwą, poddajemy się dopiero po kilku z rzędu.
+const POLL_MAX_FAILS = 6;
+let pollFails = 0;
+let pollTimer = null;
+
+function schedulePoll(ms) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(pollJob, ms);
+}
+
 async function pollJob() {
   if (!state.job) return;
   let info;
-  try { info = await api("/api/search/" + state.job); } catch (e) { $("#job").textContent = e.message; return; }
+  try {
+    info = await api("/api/search/" + state.job);
+    pollFails = 0;
+  } catch (e) {
+    pollFails++;
+    if (pollFails >= POLL_MAX_FAILS) {
+      $("#job").innerHTML = `<span class="badtxt">Brak połączenia ze szukaniem (${esc(e.message)}) – ${pollFails} prób z rzędu nieudanych.</span>
+        <button type="button" class="link" id="poll-retry">spróbuj ponownie</button>`;
+      $("#poll-retry").onclick = () => { pollFails = 0; pollJob(); };
+      return;
+    }
+    const wait = Math.min(30, 2 ** pollFails);  // 2, 4, 8, 16, 30 s
+    $("#job").innerHTML = `<span class="warntxt">Chwilowy błąd połączenia (${esc(e.message)}) – ponawiam za ${wait} s…</span>`;
+    schedulePoll(wait * 1000);
+    return;
+  }
   if (info.status === "running" || info.status === "queued") {
     let pct = info.total ? Math.round((100 * info.progress) / info.total) : 0;
     let line;
@@ -408,12 +483,17 @@ async function pollJob() {
       pct = Math.round((100 * info.elapsed) / Math.max(1, total));
       line = `do ${fmtClock(info.deadline)} · ${info.progress} pozycji · ${fmtTime(info.elapsed)} · zostało ~${fmtTime(info.eta)}`;
     } else line = `${info.progress}/${info.total} pozycji · ${fmtTime(info.elapsed)} · zostało ~${fmtTime(info.eta)}`;
+    // przewidywany czas weryfikacji (minuty) - pozostały czas szukania go nie obejmuje
+    if (info.status === "running" && info.verify_eta != null && info.verify_eta > 0) {
+      line += ` <span class="muted" title="Po szukaniu program sprawdza najlepsze wyniki na większej głębokości – to dodatkowy czas">+ weryfikacja ~${Math.max(1, Math.round(info.verify_eta / 60))} min</span>`;
+    }
     if (info.finishing) line += " · kończę i weryfikuję…";
+    if (info.status === "running" && info.load) line += ` <span class="muted" title="Profil obciążenia tego szukania (zakładka Obciążenie)">· ${esc(loadShort(info.load))}</span>`;
     $("#job").innerHTML = `<div class="progress"><div style="width:${Math.min(100, pct)}%"></div></div>
       ${line}<div class="ellipsis">${esc(info.message || "")}</div>`;
     setJobButtons(true, info.partial_available);
     refreshQueue();
-    setTimeout(pollJob, 1500);
+    schedulePoll(1500);
     return;
   }
   setJobButtons(false, false);
@@ -508,6 +588,7 @@ function renderResults() {
   renderHard(res);
   renderNovelties(res);
   renderTree(res);
+  fillOpenings(res);
   $("#btn-close-res").classList.remove("hidden");
   $("#btn-continue").classList.toggle("hidden", !res.params);
   syncResults();
@@ -535,6 +616,55 @@ function closeResult() {
 // klucz pozycji: układ, strona na ruchu, roszady, bicie w przelocie (bez liczników ruchów)
 function posKey(fen) { return fen.split(" ").slice(0, 4).join(" "); }
 
+// Indeks wyników po pozycji - liczony raz na wynik (drzewo ma nawet ~20 tys. węzłów,
+// a synchronizacja z szachownicą działa przy każdym ruchu).
+const RES_INDEX = new WeakMap();
+
+function resIndex(res) {
+  let ix = RES_INDEX.get(res);
+  if (ix) return ix;
+  const push = (m, k, v) => { const a = m.get(k); if (a) a.push(v); else m.set(k, [v]); };
+  ix = { traps: new Map(), hard: new Map(), nov: new Map(), novParent: new Map(), tree: new Map(), parent: new Map() };
+  (res.traps || []).forEach((t, i) => push(ix.traps, posKey(t.fen), i));
+  (res.hard_lines || []).forEach((h, i) => h.moments.forEach((m, j) => push(ix.hard, posKey(m.fen), [i, j])));
+  (res.novelties || []).forEach((n, i) => {
+    push(ix.nov, posKey(n.fen), i);
+    if (n.parent_fen) push(ix.novParent, posKey(n.parent_fen), i);
+  });
+  // drzewo wszerz: pierwsza (najkrótsza) droga do każdej pozycji; transpozycji nie rozwijamy
+  const q = res.tree ? [res.tree] : [];
+  for (let k = 0; k < q.length; k++) {
+    for (const c of q[k].children || []) {
+      ix.parent.set(c, q[k]);
+      const key = posKey(c.fen);
+      if (!ix.tree.has(key)) ix.tree.set(key, c);
+      if (!c.transposition && c.children && c.children.length) q.push(c);
+    }
+  }
+  RES_INDEX.set(res, ix);
+  return ix;
+}
+
+// droga (ruchy UCI od korzenia) do węzła drzewa
+function treePath(res, node) {
+  const par = resIndex(res).parent;
+  const out = [];
+  for (let n = node; n && n !== res.tree; n = par.get(n)) out.push(n.uci);
+  return out.reverse();
+}
+
+// węzeł drzewa po drodze UCI; `fens` dostaje FEN-y kolejnych pozycji (gdy podano)
+function treeNodeAt(res, ucis, fens = null) {
+  let n = res.tree;
+  for (const u of ucis) {
+    const c = (n.children || []).find((x) => x.uci === u);
+    if (!c) return null;
+    n = c;
+    if (fens) fens.push(c.fen);
+  }
+  return n;
+}
+
 // Gdy pozycja na szachownicy jest w wynikach (pułapka, moment trudnej linii, nowinka,
 // węzeł drzewa) - zaznacz te karty, przewiń do nich i pokaż strzałki jak po kliknięciu.
 function syncResults() {
@@ -542,7 +672,6 @@ function syncResults() {
   // karta kliknięta przed chwilą ma pierwszeństwo, gdy kilka kart pasuje do pozycji
   const prev = (sel) => { const e = $(sel); return e ? +e.dataset.i : -1; };
   const prevHard = prev("#tab-hard .hline.sel"), prevNov = prev("#tab-nov .nov.sel");
-  const preferFirst = (arr, i) => (i >= 0 && i < arr.length ? [i, ...arr.keys()] : [...arr.keys()]);
   $$(".trap.sel, .hline.sel, .nov.sel").forEach((e) => e.classList.remove("sel"));
   $$(".moment.cur, #tab-tree summary.cur").forEach((e) => e.classList.remove("cur"));
   $$(".tab").forEach((t) => t.classList.remove("has-match"));
@@ -550,41 +679,40 @@ function syncResults() {
   if (!res) return;
   const key = posKey(curFen());
   const found = {};
+  const ix = resIndex(res);
+  // z kilku pasujących kart wybieramy klikniętą przed chwilą, inaczej pierwszą
+  const pick = (arr, prevI, idx = (x) => x) => (arr ? arr.find((x) => idx(x) === prevI) ?? arr[0] : undefined);
 
-  const ti = (res.traps || []).findIndex((t) => posKey(t.fen) === key);
-  if (ti >= 0) {
+  const ti = pick(ix.traps.get(key), -1);
+  if (ti !== undefined) {
     const t = res.traps[ti];
     found.traps = { el: $(`#tab-traps .trap[data-i="${ti}"]`), arrows: arrowsFor(t.good, t.bad) };
   }
-  const hard = res.hard_lines || [];
-  preferFirst(hard, prevHard).some((i) => {
-    const h = hard[i];
-    const j = h.moments.findIndex((m) => posKey(m.fen) === key);
-    if (j < 0) return false;
+  const hm = pick(ix.hard.get(key), prevHard, (x) => x[0]);
+  if (hm) {
+    const [i, j] = hm;
+    const h = res.hard_lines[i];
     const card = $(`#tab-hard .hline[data-i="${i}"]`);
     const li = card && card.querySelector(`[data-sub="${j}"]`);
     if (li) li.classList.add("cur");
     found.hard = { el: card, focus: li || card, arrows: arrowsFor(h.moments[j].good, h.moments[j].bad) };
-    return true;
-  });
+  }
   const novs = res.novelties || [];
-  const order = preferFirst(novs, prevNov);
-  let ni = order.find((i) => posKey(novs[i].fen) === key) ?? -1;
+  let ni = pick(ix.nov.get(key), prevNov) ?? -1;
   let novArrows = [];
   if (ni < 0) {  // pozycja PRZED nowinką - podpowiedz ruch
-    ni = order.find((i) => posKey(novs[i].parent_fen) === key) ?? -1;
+    ni = pick(ix.novParent.get(key), prevNov) ?? -1;
     if (ni >= 0) {
       const u = novs[ni].line_uci.at(-1);
       novArrows = [{ from: u.slice(0, 2), to: u.slice(2, 4), color: "#2f7bd9", opacity: 0.8 }];
     }
   }
   if (ni >= 0) found.nov = { el: $(`#tab-nov .nov[data-i="${ni}"]`), arrows: novArrows };
-  const sum = [...$$("#tab-tree summary")].find((s) => s.dataset.key === key);
-  if (sum) {
-    // rozwiń gałęzie prowadzące do tego węzła
-    let d = sum.parentElement.parentElement.closest("details");
-    while (d) { d.open = true; d = d.parentElement.closest("details"); }
-    found.tree = { el: sum, arrows: [] };
+  const tn = ix.tree.get(key);
+  if (tn) {
+    // drzewo rysuje gałęzie przy rozwinięciu - rozwijamy (i rysujemy) drogę do węzła
+    const sum = revealTree(res, treePath(res, tn));
+    if (sum) found.tree = { el: sum, arrows: [] };
   }
 
   for (const [tab, f] of Object.entries(found)) {
@@ -629,7 +757,7 @@ function arrowsFor(good, bad) {
 function bindCards(el, cls, onPick) {
   el.querySelectorAll("." + cls).forEach((d) => {
     d.onclick = (e) => {
-      if (e.target.closest("[data-sub],[data-act]")) return;
+      if (e.target.closest("[data-sub],[data-act],.no-pick")) return;
       el.querySelectorAll("." + cls).forEach((x) => x.classList.remove("sel"));
       d.classList.add("sel");
       onPick(+d.dataset.i, null);
@@ -723,6 +851,7 @@ function renderFamilies(items, rootFen, unitFn, cardFn, keep = () => true) {
       // nagłówek tylko tam, gdzie wariant naprawdę się rozgałęzia
       if (c.count >= 2 && kids.length >= 2 && level < MAX_LEVELS) {
         html += `<details class="fam" open><summary><span class="fam-line">${lineHtml(rootFen, c.san, dim)}</span>
+          <span class="opening" data-op="${c.uci.join(",")}"></span>
           <span class="fam-count">${c.count} ${unitFn(c.count)}</span> ${deeper(c.uci)}</summary>
           <div class="fam-body">${walk(c, c.uci.length, level + 1)}</div></details>`;
       } else html += walk(c, dim, level);
@@ -810,7 +939,7 @@ function keepFn(kind, f = resFilter(kind)) {
     if (f === "verified") return it.verified === true && fullyVerified(kind, it);
     if (f === "hidden") return !!it.hidden;
     if (f === "sure") return it.confidence ? it.confidence === "games" || it.confidence === "hidden" : !!it.hidden || (it.games_total || 0) >= 30;
-    if (f === "tn") return it.games === 0;
+    if (f === "tn") return it.games === 0 && !it.games_lt;
     if (f === "main") return kind === "hard" ? !!it.main : !it.rare;
     if (f === "exact") return (it.narrow_moves || 0) >= 2;
     if (f === "games") return !!(it.local_games || it.lichess_games);
@@ -1003,12 +1132,147 @@ function statsLine(res) {
     if (warn.length) parts.push(`<b class="warntxt">${warn.join("; ")}</b>`);
     const e = tl.engine || {};
     const sec = tl.seconds || {};
-    parts.push(`<span class="muted" title="Silnik: ${e.calls || 0} analiz, ${e.cache_hits || 0} z pamięci ocen, ${e.truncated || 0} skończonych limitem czasu. Model ludzi i statystyki: ${Math.round(sec.policy || 0)} s. Kolejka: ${Math.round(sec.queue || 0)} s. Powtórzenia: ${(tl.counts || {}).repetitions || 0}. Najgłębszy półruch: ${tl.max_ply}. Otwarte pozycje: ${tl.open}">czas silnika ${fmtTime(e.busy_s || 0)}${e.cache_hits ? `, ${e.cache_hits} ocen z pamięci` : ""}</span>`);
+    parts.push(`<span class="muted" title="Silnik: ${e.calls || 0} analiz, ${e.cache_hits || 0} z pamięci ocen, ${e.truncated || 0} skończonych limitem czasu. Model ludzi i statystyki: ${Math.round(sec.policy || 0)} s. Kolejka: ${Math.round(sec.queue || 0)} s. Powtórzenia: ${(tl.counts || {}).repetitions || 0}. Najgłębszy półruch: ${tl.max_ply}. Otwarte pozycje: ${tl.open}${esc(deepenedText(tl))}">czas silnika ${fmtTime(e.busy_s || 0)}${e.cache_hits ? `, ${e.cache_hits} ocen z pamięci` : ""}</span>`);
   }
+  if (st.load) {
+    const pp = (tl && tl.engine && tl.engine.per_process) || [];
+    const per = pp.length > 1 ? ` Analizy per proces: ${pp.map((x) => x.calls).join(" / ")}.` : "";
+    parts.push(`<span class="muted" title="Profil obciążenia: ${esc(st.load.label || "")}, priorytet ${st.load.priority === "below_normal" ? "niższy" : "normalny"}.${per}">obciążenie: ${esc(loadShort(st.load))}</span>`);
+  }
+  if (res.code_version) parts.push(`<span class="muted" title="Wersja kodu programu, którym policzono to szukanie">kod ${esc(res.code_version)}</span>`);
   if (res.params && res.params.resume_of) parts.push(`kontynuacja szukania ${esc(res.params.resume_of)}`);
   if (res.human_model) parts.push(`model: ${esc(res.human_model)}`);
   if (res.opponent) parts.push(`przeciwnik: ${esc(res.opponent.name)} (${res.opponent.games} partii)`);
   return parts.join(" · ") + "." + (res.partial ? ' <b class="warntxt">Wyniki częściowe (bez weryfikacji).</b>' : "");
+}
+
+// ------------------------------------------------------------------ mapa budżetu
+
+const BUDGET_FAMILY_PLIES = 4;   // rodzina = wspólne pierwsze 4 półruchy (jak w szukaniu)
+const BUDGET_OVER = 5;           // ostrzeżenie: udział w budżecie > 5× dojście
+const BUDGET_MAP = new WeakMap();
+
+// pozycja przeanalizowana = rozwinięta (ma dzieci albo listę ruchów przeciwnika); transpozycje to odnośniki
+function treeAnalysed(n) {
+  return !n.transposition && ((n.children && n.children.length > 0) || (n.moves_info && n.moves_info.length > 0));
+}
+
+// Udział rodzin (4 półruchy od pozycji szukania) w przeanalizowanych pozycjach vs szansa dojścia.
+function budgetMap(res) {
+  let bm = BUDGET_MAP.get(res);
+  if (bm) return bm;
+  const fams = [];
+  let shallow = 0;
+  const countUnder = (n) => {
+    let k = 0;
+    const st = [n];
+    while (st.length) {
+      const x = st.pop();
+      if (x.transposition) continue;
+      if (treeAnalysed(x)) k++;
+      for (const c of x.children || []) st.push(c);
+    }
+    return k;
+  };
+  const walk = (n, ucis, sans) => {
+    if (ucis.length === BUDGET_FAMILY_PLIES) {
+      const k = countUnder(n);
+      if (k) fams.push({ uci: ucis, san: sans, reach: n.reach ?? 0, analysed: k });
+      return;
+    }
+    if (treeAnalysed(n)) shallow++;
+    if (n.transposition) return;
+    for (const c of n.children || []) walk(c, ucis.concat(c.uci), sans.concat(c.san));
+  };
+  if (res.tree) walk(res.tree, [], []);
+  const total = shallow + fams.reduce((a, f) => a + f.analysed, 0);
+  fams.forEach((f) => {
+    f.share = total ? f.analysed / total : 0;
+    f.over = f.share >= 0.01 && f.share > BUDGET_OVER * f.reach;
+  });
+  fams.sort((a, b) => b.analysed - a.analysed);
+  bm = { fams, total, shallow };
+  BUDGET_MAP.set(res, bm);
+  return bm;
+}
+
+function budgetMapHtml(res) {
+  const { fams, total, shallow } = budgetMap(res);
+  if (fams.length < 2) return "";
+  const rootFen = res.params.fen;
+  const over = fams.filter((f) => f.over);
+  const shown = fams.slice(0, 12);
+  for (const f of over) if (!shown.includes(f)) shown.push(f);  // ostrzeżenia zawsze widać
+  const rest = fams.filter((f) => !shown.includes(f));
+  const maxShare = Math.max(...shown.map((f) => f.share), 0.001);
+  const ratio = (f) => (f.reach > 0 ? f.share / f.reach : Infinity);
+  const ratioStr = (f) => { const r = ratio(f); return r === Infinity ? "∞" : r >= 10 ? r.toFixed(0) + "×" : r.toFixed(1) + "×"; };
+  const rows = shown.map((f) => `<tr class="${f.over ? "over" : ""}" ${f.over ? `title="Ta rodzina zabrała ${ratioStr(f)} więcej budżetu, niż wynika z szansy dojścia – szukanie mogło w nią „zanurkować”"` : ""}>
+      <td class="l">${movesText(rootFen, f.san)} <span class="opening" data-op="${f.uci.join(",")}"></span></td>
+      <td>${reachStr(f.reach)}</td>
+      <td><span class="bar" style="width:${Math.max(1, Math.round(50 * f.share / maxShare))}px"></span> ${pctStr(f.share)}</td>
+      <td>${f.analysed}</td><td>${f.over ? "⚠ " : ""}${ratioStr(f)}</td></tr>`).join("");
+  const restRow = rest.length ? `<tr class="muted"><td class="l">pozostałe ${rest.length} ${plural(rest.length, "rodzina", "rodziny", "rodzin")}</td>
+      <td>${reachStr(rest.reduce((a, f) => a + f.reach, 0))}</td><td>${pctStr(rest.reduce((a, f) => a + f.share, 0))}</td>
+      <td>${rest.reduce((a, f) => a + f.analysed, 0)}</td><td></td></tr>` : "";
+  const shallowRow = shallow ? `<tr class="muted"><td class="l">pozycje przed rodzinami (pierwsze 3 półruchy)</td><td></td>
+      <td>${pctStr(total ? shallow / total : 0)}</td><td>${shallow}</td><td></td></tr>` : "";
+  return `<details class="budget-map"><summary>Mapa budżetu: ${fams.length} ${plural(fams.length, "rodzina", "rodziny", "rodzin")} (${BUDGET_FAMILY_PLIES} półruchy)${over.length
+      ? ` – <b class="warntxt">⚠ ${over.length} ${plural(over.length, "rodzina zabrała", "rodziny zabrały", "rodzin zabrało")} &gt; ${BUDGET_OVER}× więcej budżetu niż dojście</b>` : " – bez ostrzeżeń"}
+      <span class="opening" data-op=""></span></summary>
+    <p class="muted small">Ile przeanalizowanych pozycji (z ${total}) przypadło na każdą rodzinę wariantów w porównaniu z szansą, że przeciwnik do niej dojdzie.
+      Na Twoich ruchach dojście się nie zmniejsza (wybierasz je Ty), więc rodziny różniące się tylko Twoim ruchem mają podobne dojście.
+      Ostrzeżenie: udział w budżecie ponad ${BUDGET_OVER}× większy niż dojście (przy udziale ≥ 1%).</p>
+    <table class="bmap"><tr><th class="l">rodzina</th><th>dojście</th><th>udział w budżecie</th><th>pozycji</th><th>udział / dojście</th></tr>
+    ${rows}${restRow}${shallowRow}</table></details>`;
+}
+
+// ------------------------------------------------------------------ nazwy debiutów (ECO)
+// Z zapamiętanych odpowiedzi explorera Lichess (serwer nie pyta sieci). Element
+// <span class="opening" data-op="ruchy UCI od pozycji szukania"> dostaje nazwę najgłębszej
+// nazwanej pozycji na tej drodze - tylko gdy różni się od nazwy pozycji szukania.
+const OPENINGS = new Map();  // id wyniku -> Map(droga -> nazwa)
+
+async function fillOpenings(res) {
+  const els = $$(".opening[data-op]");
+  if (!els.length || !res || !res.tree) return;
+  let cache = OPENINGS.get(res.id);
+  if (!cache) { cache = new Map(); OPENINGS.set(res.id, cache); }
+  const want = [...new Set(["", ...els.map((e) => e.dataset.op)])].filter((k) => !cache.has(k)).slice(0, 150);
+  if (want.length) {
+    const paths = want.map((k) => {
+      const fens = [res.params.fen];
+      treeNodeAt(res, k ? k.split(",") : [], fens);
+      return fens;
+    });
+    try {
+      const r = await api("/api/openings", { method: "POST", body: { paths } });
+      want.forEach((k, i) => cache.set(k, r.names[i] || ""));
+    } catch (_) { return; }  // brak nazw nie przeszkadza
+  }
+  if (!state.result || state.result.id !== res.id) return;
+  const rootName = cache.get("") || "";
+  $$(".opening[data-op]").forEach((e) => {
+    const k = e.dataset.op;
+    if (!cache.has(k)) return;
+    const name = cache.get(k);
+    e.textContent = k === "" ? (name ? `debiut: ${name}` : "") : (name && name !== rootName ? name : "");
+    e.title = name ? `Nazwa debiutu (Lichess): ${name}` : "";
+  });
+}
+
+// Pogłębianie linii głównych w rozbiciu na rodziny (telemetria szukania; starsze wyniki jej nie mają).
+// Format: {rodzina: liczba} albo [{family|line|name, count|n|deepened}].
+function deepenedText(tl) {
+  const d = tl && (tl.deepened_families || tl.deepened_by_family);
+  if (!d) return "";
+  let rows = Array.isArray(d)
+    ? d.map((x) => (typeof x === "object" && x ? [x.family ?? x.line ?? x.name ?? "?", x.count ?? x.n ?? x.deepened ?? 0] : [String(x), ""]))
+    : Object.entries(d);
+  rows = rows.filter((r) => r[1] !== 0).sort((a, b) => (+b[1] || 0) - (+a[1] || 0));
+  if (!rows.length) return "";
+  const txt = rows.slice(0, 10).map(([f, n]) => `${Array.isArray(f) ? f.join(" ") : f}: ${n}`).join("; ");
+  return `. Pogłębianie wg rodzin: ${txt}${rows.length > 10 ? ` (+${rows.length - 10} innych)` : ""}`;
 }
 
 function fillReal() { $$("#tab-traps [data-real]").forEach((e) => (e.innerHTML = realHtml(+e.dataset.real))); }
@@ -1101,18 +1365,19 @@ function renderTraps(res) {
     <b>W partiach</b> – ilu graczy z wybranego rankingu naprawdę wpadło w tę pułapkę w bazie / na Lichess i jaki potem
     był Twój wynik (dla porównania: wynik ze wszystkich partii z tą pozycją), z 95% przedziałem ufności. ★ oznacza pułapkę do repertuaru.</p>
     <p><b>Zysk</b> – o ile rośnie Twój oczekiwany wynik w tej pozycji dzięki ludzkim błędom (w porównaniu z najlepszą obroną).
-    <b>Na 100 partii</b> – to samo w punktach na 100 partii od pozycji startowej (uwzględnia dojście).
+    <b>Na 100 partii</b> – to samo w punktach na 100 partii od pozycji startowej (uwzględnia dojście); to główna liczba
+    na karcie, obok dojścia, błędu i oceny po karze. Pozostałe miary (siła, zysk, koszt, ukrycie, partie) są w „Szczegółach”.
     <b>Koszt</b> – ile oceny oddajesz swoimi ruchami w linii względem najlepszych ruchów silnika.
     <b>Ukrycie</b> – od jakiej głębokości silnik widzi, że zły ruch jest błędem (im głębiej, tym trudniej człowiekowi).
     <span class="tag soft">bez partii</span> / <span class="tag soft">mało partii</span> – przewidywany błąd pochodzi (głównie) z modelu, więc część z modelu jest skalibrowana na prawdziwych partiach
     (model przeszacowuje wysokie odsetki błędów). Pułapki z bardzo małym dojściem są na końcu listy.</p></details>`;
   if (!traps.length) {
     el.innerHTML = help + `<p class="muted">Brak pułapek. Spróbuj większej liczby pozycji, innego zakresu rankingu
-      albo łagodniejszego progu oceny.</p>`;
+      albo łagodniejszego progu oceny.</p>` + budgetMapHtml(res);
     return;
   }
   el.innerHTML = help + `<p class="muted small">${statsLine(res)} Najlepsze = dojście × siła (oczekiwana strata przeciwnika na partię).</p>` +
-    toolbar("traps") + renderFamilies(traps, rootFen, (n) => plural(n, "pułapka", "pułapki", "pułapek"), (i, num, dim) => {
+    budgetMapHtml(res) + toolbar("traps") + renderFamilies(traps, rootFen, (n) => plural(n, "pułapka", "pułapki", "pułapek"), (i, num, dim) => {
       const t = traps[i];
       const line = t.line.length ? lineHtml(rootFen, t.line, dim) : "(od razu w tej pozycji)";
       const ev = (d) => fmtEval(myToWhite(d.cp, color));
@@ -1131,20 +1396,24 @@ function renderTraps(res) {
           ${oppHtml(t.opponent, res)}
         </div>
         <div class="trap-meta">
+          ${t.per100 != null ? `<span class="main-num" title="Oczekiwany zysk w punktach na 100 partii od pozycji startowej (dojście × zysk) – główna miara pułapki">+<b>${t.per100.toFixed(t.per100 < 1 ? 2 : 1)}</b> pkt / 100 partii</span>` : ""}
           <span title="Szansa, że przeciwnik swoimi typowymi ruchami doprowadzi do tej pozycji">dojście <b>${reachStr(t.reach)}</b></span>
-          ${t.pop_reach != null && t.reach > 0 ? `<span class="${t.pop_reach < t.reach / 3 ? "goodtxt" : "muted"}" title="Jak często gracz z tego rankingu w ogóle trafia na tę pozycję (na Twoich ruchach liczy się, jak często grają je ludzie). Dużo mniej niż dojście = asymetria przygotowania: Ty tę linię wybierasz, on spotyka ją rzadko i zna ją gorzej">przeciwnicy widzą ją ${t.pop_reach === 0 ? "prawie nigdy" : `w ${reachStr(t.pop_reach)} partii${t.pop_reach < t.reach / 3 ? ` (${Math.round(t.reach / t.pop_reach)}× rzadziej)` : ""}`}</span>` : ""}
           <span title="Ile % ludzi popełnia tu błąd${t.calibrated ? ` (model: ${pctStr(t.error_raw || 0)}, po kalibracji na partiach)` : ""}">błąd <b>${pctStr(t.error_chance)}</b></span>
+          ${t.bad && t.bad[0] ? `<span title="Ocena po najczęstszym złym ruchu (z perspektywy białych)">kara <b>${fmtEval(myToWhite(t.bad[0].cp, color))}</b></span>` : ""}
+          ${verifiedTag("traps", t)}
+        </div>
+        <details class="trap-more"><summary class="no-pick">Szczegóły</summary>
+        <div class="trap-meta">
+          ${t.pop_reach != null && t.reach > 0 ? `<span class="${t.pop_reach < t.reach / 3 ? "goodtxt" : "muted"}" title="Jak często gracz z tego rankingu w ogóle trafia na tę pozycję (na Twoich ruchach liczy się, jak często grają je ludzie). Dużo mniej niż dojście = asymetria przygotowania: Ty tę linię wybierasz, on spotyka ją rzadko i zna ją gorzej">przeciwnicy widzą ją ${t.pop_reach === 0 ? "prawie nigdy" : `w ${reachStr(t.pop_reach)} partii${t.pop_reach < t.reach / 3 ? ` (${Math.round(t.reach / t.pop_reach)}× rzadziej)` : ""}`}</span>` : ""}
           <span title="Średnio ile % szansy wygranej przeciwnik tu oddaje">siła <b>${(t.trick * 100).toFixed(1)}</b></span>
           ${t.gain != null ? `<span title="O ile rośnie Twój oczekiwany wynik w tej pozycji dzięki ludzkim błędom">zysk <b>+${(t.gain * 100).toFixed(1)}%</b></span>` : ""}
-          ${t.per100 != null ? `<span title="Oczekiwany zysk w punktach na 100 partii od pozycji startowej (dojście × zysk)">na 100 partii <b>+${t.per100.toFixed(t.per100 < 1 ? 2 : 1)} pkt</b></span>` : ""}
           ${t.line_net ? `<span class="${t.line_net.per100 < 0 ? "costtxt" : "muted"}" title="Czy opłaca się Twoje pierwsze odejście od najlepszego ruchu w tej linii (${esc(t.line_net.at)} zamiast ${esc(t.line_net.best)}): oczekiwany wynik ze WSZYSTKIMI pułapkami i błędami przeciwnika po nim minus wynik po najlepszym ruchu, w punktach na 100 partii. Dotyczy całej linii, nie tylko tej pułapki.">${esc(t.line_net.at)}: netto <b>${t.line_net.per100 >= 0 ? "+" : ""}${t.line_net.per100.toFixed(2)}</b></span>` : ""}
           ${t.cost >= 10 ? `<span class="costtxt" title="Ile oceny oddajesz swoimi ruchami w tej linii względem najlepszych ruchów silnika">koszt <b>−${(t.cost / 100).toFixed(2)}</b></span>` : ""}
           ${hiddenTag(t)}
           ${t.calibrated ? `<span class="tag soft" title="${t.games_total ? `Tylko ${t.games_total} partii - błąd w dużej części przewiduje model` : "Brak partii - błąd przewiduje sam model"}; część z modelu skalibrowano na prawdziwych partiach (przed kalibracją ${pctStr(t.error_raw || 0)})">${t.games_total ? "mało partii" : "bez partii"}</span>` : ""}
           ${t.rare ? '<span class="tag soft" title="Bardzo mała szansa dojścia - poniżej progu z ustawień">rzadkie dojście</span>' : ""}
-          ${verifiedTag("traps", t)}
           <span class="muted" title="Liczba partii z tą pozycją (wybrany zakres rankingu)">${gamesStr(t.local_games, t.lichess_games)}</span>
-        </div>
+        </div></details>
       </div>`;
     }, keepFn("traps"));
   bindToolbar(el);
@@ -1242,13 +1511,14 @@ function renderNovelties(res) {
       ? `<div class="small" data-sub="1" title="Pokaż pułapkę"><span class="muted">Dalej pułapka:</span> ${lineText(rootFen, n.follow_trap.line)}
          <small>(błąd ${pctStr(n.follow_trap.error)})</small></div>` : "";
     const share = n.share != null && n.parent_games ? ` (${(n.share * 100).toFixed(n.share < 0.01 ? 2 : 1)}%)` : "";
-    const games = n.games === 0 ? '<span class="tag tn">TN</span> nigdy nie grane'
+    const games = n.games_lt ? `<span class="tag soft" title="Ruchu nie ma na liście explorera Lichess, ale lista była obcięta (pokazuje tylko najczęstsze ruchy) – ruch grano rzadziej niż najrzadszy z listy, może nawet nigdy">&lt; ${n.games_lt.toLocaleString("pl")} partii</span>`
+      : n.games === 0 ? '<span class="tag tn">TN</span> nigdy nie grane'
       : n.rare_only ? `<span class="tag soft" title="Ruch ma sporo partii, ale mały udział w tej pozycji">rzadki wariant</span> grane <b>${n.games.toLocaleString("pl")}</b>×${share}`
       : `grane <b>${n.games}</b>×${share}`;
     return `<div class="nov ${mark("nov", n).star ? "starred" : ""}" data-i="${i}">
       <div class="trap-head"><span class="num">#${num}</span><span class="line">${pre}</span>${markHtml("nov", n)}</div>
       ${noteHtml("nov", n)}
-      <div class="nov-move"><b class="novmv">${mvNo(n.parent_fen, n.san)}!?</b> ${n.rare_only ? "" : n.tn ? "TN" : "N"}
+      <div class="nov-move"><b class="novmv">${mvNo(n.parent_fen, n.san)}!?</b> ${n.rare_only ? "" : n.tn && !n.games_lt ? "TN" : "N"}
         <span class="muted small">– ${games} na ${(n.parent_games || 0).toLocaleString("pl")} partii w tej pozycji</span></div>
       <div class="small">Ocena <b>${ev(n.eval)}</b> · najlepszy ruch silnika ${n.best_san ? mvNo(n.parent_fen, n.best_san) : "?"} ${ev(n.best_cp)}
         <span class="muted">(różnica ${(n.loss / 100).toFixed(2)})</span></div>
@@ -1299,40 +1569,87 @@ async function loadLine(res, ucis, arrows, upTo = null) {
   refresh();
 }
 
-function renderTree(res) {
-  const el = $("#tab-tree");
+// Zakładka „Drzewo”: gałęzie rysujemy dopiero przy rozwinięciu (drzewo może mieć ~20 tys.
+// węzłów), a kliknięcia i rozwijanie obsługuje jeden słuchacz na całej zakładce.
+function treeListHtml(res, node, path, openLevels) {
+  if (!node.children || !node.children.length) return "";
   const color = res.params.color;
   const rootFen = res.params.fen;
   const rootTurnWhite = rootFen.split(" ")[1] === "w";
-  const build = (node, path, depth) => {
-    if (!node.children.length) return "";
-    const items = node.children.map((c) => {
-      const p = path.concat(c.uci);
-      const idx = p.length - 1;
-      const whiteMove = (idx % 2 === 0) === rootTurnWhite;
-      const mine = whiteMove === (color === "white");
-      const label = `${moveNumberPrefix(rootFen, idx) || (whiteMove ? "" : "")}${c.san}`;
-      const meta = [`<span class="ev">${c.eval !== null ? fmtEval(myToWhite(c.eval, color)) : ""}</span>`];
-      if (!mine) meta.push(`<span class="muted">${pctStr(c.prob)}</span>`);
-      if (c.novelty) meta.push(`<span class="tag tn" title="Nowinka: grane ${c.novelty.games}× na ${c.novelty.parent_games} partii">${c.novelty.tn ? "TN" : "N"}</span>`);
-      if (c.moment) meta.push(`<span class="tag" title="Trudny moment: myli się ${pctStr(c.moment.error)}">${c.moment.type === "only" ? "jedyny ruch" : "trudne"}</span>`);
-      else if (c.trick >= 0.03) meta.push(`<span class="tag" title="oczekiwana strata przeciwnika w tej pozycji">pułapka ${(c.trick * 100).toFixed(0)}</span>`);
-      if (c.hidden) meta.push('<span class="tag hid">ukryta</span>');
-      if (c.verified === true) meta.push('<span class="tag ok">✓</span>');
-      if (c.transposition) meta.push('<span class="tag soft" title="Ta sama pozycja jest w drzewie inną kolejnością ruchów">↔ transpozycja</span>');
-      const g = gamesStr(c.local_games, c.lichess_games);
-      if (g) meta.push(`<span class="muted small">${g}</span>`);
-      const sub = build(c, p, depth + 1);
-      return `<li><details ${depth < 1 ? "open" : ""}><summary data-path="${p.join(",")}" data-key="${posKey(c.fen)}" class="${mine ? "mine" : "opp"}">
-        <b>${label}</b> ${meta.join(" ")}</summary>${sub}</details></li>`;
-    }).join("");
-    return `<ul>${items}</ul>`;
-  };
-  el.innerHTML = build(res.tree, [], 0) || '<p class="muted">Puste drzewo.</p>';
-  el.querySelectorAll("summary").forEach((s) => {
-    s.addEventListener("click", (e) => {
-      if (e.offsetX > 18) { e.preventDefault(); loadLine(res, s.dataset.path.split(",")); }
-    });
+  const items = node.children.map((c) => {
+    const p = path.concat(c.uci);
+    const idx = p.length - 1;
+    const whiteMove = (idx % 2 === 0) === rootTurnWhite;
+    const mine = whiteMove === (color === "white");
+    const label = `${moveNumberPrefix(rootFen, idx)}${c.san}`;
+    const meta = [`<span class="ev">${c.eval !== null ? fmtEval(myToWhite(c.eval, color)) : ""}</span>`];
+    if (!mine) meta.push(`<span class="muted">${pctStr(c.prob)}</span>`);
+    if (c.novelty) {
+      const nv = c.novelty;
+      const tip = nv.games_lt ? `Nowinka: grane rzadziej niż ${nv.games_lt}× (lista ruchów explorera obcięta) na ${nv.parent_games} partii`
+        : `Nowinka: grane ${nv.games}× na ${nv.parent_games} partii`;
+      meta.push(`<span class="tag tn" title="${tip}">${nv.games_lt ? `&lt;${nv.games_lt}` : nv.tn ? "TN" : "N"}</span>`);
+    }
+    if (c.moment) meta.push(`<span class="tag" title="Trudny moment: myli się ${pctStr(c.moment.error)}">${c.moment.type === "only" ? "jedyny ruch" : "trudne"}</span>`);
+    else if (c.trick >= 0.03) meta.push(`<span class="tag" title="oczekiwana strata przeciwnika w tej pozycji">pułapka ${(c.trick * 100).toFixed(0)}</span>`);
+    if (c.hidden) meta.push('<span class="tag hid">ukryta</span>');
+    if (c.verified === true) meta.push('<span class="tag ok">✓</span>');
+    if (c.transposition) meta.push('<span class="tag soft" title="Ta sama pozycja jest w drzewie inną kolejnością ruchów">↔ transpozycja</span>');
+    const g = gamesStr(c.local_games, c.lichess_games);
+    if (g) meta.push(`<span class="muted small">${g}</span>`);
+    const has = !c.transposition && c.children && c.children.length;
+    const open = has && openLevels > 0;
+    const sub = open ? treeListHtml(res, c, p, openLevels - 1) : "";
+    return `<li><details${open ? " open" : ""}${has && !open ? ' data-lazy="1"' : ""}><summary data-path="${p.join(",")}" class="${mine ? "mine" : "opp"}">
+      <b>${label}</b> ${meta.join(" ")}</summary>${sub}</details></li>`;
+  }).join("");
+  return `<ul>${items}</ul>`;
+}
+
+// dorysuj gałąź (jeśli jeszcze nie narysowana) i ją rozwiń
+function expandTreeDetails(res, d) {
+  if (d.dataset.lazy) {
+    delete d.dataset.lazy;
+    const sum = d.querySelector(":scope > summary");
+    const path = sum.dataset.path ? sum.dataset.path.split(",") : [];
+    const node = treeNodeAt(res, path);
+    if (node) d.insertAdjacentHTML("beforeend", treeListHtml(res, node, path, 0));
+  }
+  d.open = true;
+}
+
+// rozwiń drogę do węzła; zwraca jego <summary> (albo null, gdy zakładka nie jest narysowana)
+function revealTree(res, path) {
+  const el = $("#tab-tree");
+  if (!el.firstElementChild || el.dataset.res !== String(res.id)) return null;
+  let sum = null;
+  for (let i = 1; i <= path.length; i++) {
+    sum = el.querySelector(`summary[data-path="${path.slice(0, i).join(",")}"]`);
+    if (!sum) return null;
+    if (i < path.length) expandTreeDetails(res, sum.parentElement);
+  }
+  return sum;
+}
+
+function renderTree(res) {
+  const el = $("#tab-tree");
+  el.dataset.res = String(res.id);
+  el.innerHTML = treeListHtml(res, res.tree, [], 1) || '<p class="muted">Puste drzewo.</p>';
+  if (el.dataset.bound) return;
+  el.dataset.bound = "1";
+  // rozwinięcie gałęzi (zdarzenie toggle nie bąbelkuje - łapiemy je w fazie przechwytywania)
+  el.addEventListener("toggle", (e) => {
+    const d = e.target;
+    if (d.tagName === "DETAILS" && d.open && d.dataset.lazy && state.result) expandTreeDetails(state.result, d);
+  }, true);
+  // kliknięcie w ruch (poza trójkątem rozwijania) pokazuje pozycję na szachownicy
+  el.addEventListener("click", (e) => {
+    const s = e.target.closest("summary");
+    if (!s || !el.contains(s) || !state.result) return;
+    if (e.clientX - s.getBoundingClientRect().left > 18) {
+      e.preventDefault();
+      loadLine(state.result, s.dataset.path.split(","));
+    }
   });
 }
 
@@ -1382,6 +1699,8 @@ async function loadStatus() {
     ].join("");
     $("#set-info").textContent = s.lichess_error ? "Ostatni błąd Lichess: " + s.lichess_error : (s.lichess_token ? "Token ustawiony." : "Brak tokenu - statystyki Lichess wyłączone.");
     renderSettings(s);
+    $("#code-banner").classList.toggle("hidden", !s.code_stale);
+    if (s.code_version) $("#code-banner").title = `Działający kod: ${s.code_version}`;
     if (s.search_running || s.queued) refreshQueue();
     // częstsze odświeżanie, gdy coś się dzieje w tle
     clearTimeout(statusTimer);
@@ -1686,7 +2005,8 @@ $("#btn-pgn").onclick = async () => {
 };
 $$(".tab").forEach((b) => (b.onclick = () => {
   $$(".tab").forEach((x) => x.classList.toggle("active", x === b));
-  for (const t of ["traps", "hard", "nov", "tree"]) $("#tab-" + t).classList.toggle("hidden", b.dataset.tab !== t);
+  $$(".tab-body").forEach((x) => x.classList.toggle("hidden", x.id !== "tab-" + b.dataset.tab));
+  if (b.dataset.tab === "load") loadSystem();
   scrollToMatch();
 }));
 
@@ -1820,3 +2140,116 @@ $("#btn-calib-cancel").onclick = async () => {
   setTimeout(loadCalib, 500);
 };
 $("#btn-settings").addEventListener("click", () => loadCalib());
+
+// ------------------------------------------------------------------ zakładka „Obciążenie”
+
+const LOAD = { sys: null, sel: null };
+
+function loadTotals(d) {
+  const hw = (LOAD.sys && LOAD.sys.hardware) || {};
+  const threads = d.processes * d.threads, hash = d.processes * d.hash_mb;
+  const logical = hw.logical || 0, ram = hw.ram_total_mb || 0;
+  return { threads, hash, logical, ram,
+           tPct: logical ? threads / logical : 0, hPct: ram ? hash / ram : 0 };
+}
+
+function loadMeter(frac, warn) {
+  const w = Math.max(0, Math.min(1, frac)) * 100;
+  return `<div class="load-meter${warn ? " warn" : ""}"><div style="width:${w.toFixed(0)}%"></div></div>`;
+}
+
+function loadCustomValues() {
+  return {
+    processes: parseInt($("#lc-proc").value, 10) || 1,
+    threads: parseInt($("#lc-threads").value, 10) || 1,
+    hash_mb: parseInt($("#lc-hash").value, 10) || 16,
+    priority: $("#lc-prio").value || "normal",
+  };
+}
+
+function loadFillCustom(d) {
+  $("#lc-proc").value = d.processes; $("#lc-threads").value = d.threads;
+  $("#lc-hash").value = d.hash_mb; $("#lc-prio").value = d.priority || "normal";
+}
+
+function loadRenderSummary() {
+  const s = LOAD.sys; if (!s) return;
+  const custom = LOAD.sel === "custom";
+  $("#load-custom").classList.toggle("off", !custom);
+  $$("#load-custom input, #load-custom select").forEach((x) => (x.disabled = !custom));
+  const d = custom ? loadCustomValues() : s.presets[LOAD.sel];
+  if (!d) return;
+  const t = loadTotals(d), lim = (s.limits && s.limits.hash_ram_limit) || 0.7;
+  const warn = [];
+  if (t.logical && t.threads > t.logical) warn.push(`procesy × wątki większe niż ${t.logical} wątków – zostaną zmniejszone`);
+  if (t.ram && t.hash > lim * t.ram) warn.push(`łączny Hash ponad ${Math.round(lim * 100)}% RAM – zostanie zmniejszony`);
+  $("#load-summary").innerHTML =
+    `<b>${d.processes} × ${d.threads} wątków, Hash ${d.hash_mb} MB na proces</b>` +
+    `${d.priority === "below_normal" ? " · niższy priorytet" : ""}<br>` +
+    `Wątki: ${t.threads} z ${t.logical || "?"}${loadMeter(t.tPct, t.threads > t.logical)}` +
+    `Pamięć silnika: ${(t.hash / 1024).toFixed(1)} GB z ${(t.ram / 1024).toFixed(0)} GB RAM` +
+    `${loadMeter(t.hPct, t.hPct > lim)}` +
+    (warn.length ? `<div class="load-warn">${warn.map(esc).join("<br>")}</div>` : "");
+}
+
+function loadRender() {
+  const s = LOAD.sys, hw = s.hardware;
+  const cores = hw.hybrid && hw.p_cores != null
+    ? `${hw.p_cores} rdzeni wydajnych + ${hw.e_cores} energooszczędnych, `
+    : hw.physical ? `${hw.physical} rdzeni, ` : "";
+  const gb = (mb) => (mb == null ? "?" : (mb / 1024).toFixed(1));
+  let run = "";
+  if (s.running) run = `<br>Trwające szukanie liczy na: <b>${esc(s.running.label || s.running.profile || "")}</b>` +
+    ` (${s.running.processes} × ${s.running.threads} wątków).`;
+  $("#load-hw").innerHTML = `<b>${esc(hw.cpu || "Procesor")}</b><br>${cores}${hw.logical} wątków · ` +
+    `RAM ${gb(hw.ram_total_mb)} GB, wolne ${gb(hw.ram_free_mb)} GB<br>` +
+    `Następne szukanie: <b>${esc(s.effective.label || "")}</b> – ${esc(s.effective.summary || "")}${run}`;
+  const opts = ["max", "medium", "low"].filter((k) => s.presets[k]).map((k) => {
+    const p = s.presets[k];
+    return `<button type="button" class="load-preset ghost${LOAD.sel === k ? " sel" : ""}" data-p="${k}">` +
+      `<b>${esc(p.label)}</b>${p.processes} × ${p.threads} wątków, ${p.hash_mb} MB na proces<br>` +
+      `<span class="muted small">${esc(p.summary)}</span></button>`;
+  });
+  opts.push(`<button type="button" class="load-preset ghost${LOAD.sel === "custom" ? " sel" : ""}" data-p="custom">` +
+    `<b>Własne ustawienia</b>procesy, wątki i pamięć poniżej</button>`);
+  $("#load-presets").innerHTML = opts.join("");
+  $$("#load-presets .load-preset").forEach((b) => (b.onclick = () => {
+    if (b.dataset.p === "custom" && LOAD.sel !== "custom" && s.presets[LOAD.sel]) loadFillCustom(s.presets[LOAD.sel]);
+    LOAD.sel = b.dataset.p;
+    $("#load-msg").textContent = "";
+    loadRender();
+  }));
+  loadRenderSummary();
+}
+
+async function loadSystem() {
+  try {
+    LOAD.sys = await api("/api/system");
+  } catch (e) {
+    $("#load-hw").textContent = "Nie udało się odczytać sprzętu: " + e.message;
+    return;
+  }
+  const s = LOAD.sys;
+  if (LOAD.sel === null) {
+    LOAD.sel = s.presets[s.setting] || s.setting === "custom" ? s.setting : "medium";
+    const c = s.custom && s.custom.processes ? s.custom : (s.presets[LOAD.sel] || s.effective);
+    loadFillCustom(c);
+  }
+  $("#lc-proc").max = (s.limits && s.limits.max_processes) || 8;
+  $("#lc-threads").max = s.hardware.logical || 64;
+  loadRender();
+}
+
+$$("#load-custom input, #load-custom select").forEach((x) => (x.oninput = loadRenderSummary));
+$("#load-save").onclick = async () => {
+  const body = { load_profile: LOAD.sel };
+  if (LOAD.sel === "custom") body.load_custom = loadCustomValues();
+  try {
+    await api("/api/settings", { method: "POST", body });
+    LOAD.sys = await api("/api/system");
+    if (LOAD.sel === "custom" && LOAD.sys.custom && LOAD.sys.custom.processes) loadFillCustom(LOAD.sys.custom);
+    loadRender();
+    const notes = (LOAD.sys.effective && LOAD.sys.effective.notes) || [];
+    $("#load-msg").textContent = "Zapisane – działa od następnego szukania." + (notes.length ? " " + notes.join("; ") : "");
+  } catch (e) { $("#load-msg").textContent = "Błąd: " + e.message; }
+};

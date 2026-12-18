@@ -5,6 +5,7 @@
 <title>ChessPrep</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="extra.css">
 </head>
 <body>
 <header>
@@ -13,6 +14,8 @@
   <button id="btn-settings" class="ghost" title="Ustawienia">⚙</button>
 </header>
 <div id="update-banner" class="banner hidden"></div>
+<div id="code-banner" class="banner warn hidden">Kod programu się zmienił – uruchom program ponownie
+  <span class="muted small">(okno ma już nowe pliki, a serwer wciąż działa na starym kodzie Pythona)</span></div>
 
 <main>
   <!-- LEWA KOLUMNA: szachownica -->
@@ -91,7 +94,15 @@
             <select id="p-opponent"><option value="">— nikogo —</option></select>
           </label>
         </details>
-        <details>
+        <div class="presets small" title="Gotowe zestawy ustawień – wypełniają pola niżej (w tym zaawansowane); wszystko można potem zmienić ręcznie">
+          <span class="muted">Zestaw:</span>
+          <button type="button" class="small" data-preset="quick">Szybki przegląd</button>
+          <button type="button" class="small" data-preset="night">Noc</button>
+          <button type="button" class="small" data-preset="opp">Pod przeciwnika</button>
+          <button type="button" class="small" data-preset="main">Linie główne</button>
+        </div>
+        <div id="preset-info" class="muted small hidden"></div>
+        <details id="adv-box">
           <summary>Zaawansowane</summary>
           <label>Głębokość silnika <input id="p-depth" type="number" min="8" max="30" value="16"></label>
           <label title="Gałęzie, do których przeciwnik dochodzi rzadko (poniżej 1%), liczone są płycej – do tej głębokości przy 0,1%. Równa głębokości silnika = wyłączone.">Głębokość dla mało prawdopodobnych gałęzi <input id="p-depth-min" type="number" min="6" max="30" value="14"></label>
@@ -162,11 +173,34 @@
         <button data-tab="hard" class="tab">Trudne linie</button>
         <button data-tab="nov" class="tab">Nowinki</button>
         <button data-tab="tree" class="tab">Drzewo</button>
+        <button data-tab="extra" class="tab" title="Praktycznie vs silnik, dossier przeciwnika, baza zadań Lichess, model DSC">Przygotowanie</button>
+        <button data-tab="load" class="tab tab-load" title="Ile mocy komputera dostaje szukanie: procesy silnika, wątki, pamięć">Obciążenie</button>
       </div>
       <div id="tab-traps" class="tab-body"></div>
       <div id="tab-hard" class="tab-body hidden"></div>
       <div id="tab-nov" class="tab-body hidden"></div>
       <div id="tab-tree" class="tab-body hidden"></div>
+      <div id="tab-extra" class="tab-body hidden"></div>
+      <div id="tab-load" class="tab-body hidden">
+        <div class="load">
+          <div id="load-hw" class="setbox small">Sprawdzam sprzęt…</div>
+          <div id="load-presets" class="load-presets"></div>
+          <div id="load-custom" class="form load-custom">
+            <label title="Ile pozycji liczy się naraz. Kilka procesów po kilka wątków daje więcej pozycji na godzinę niż jeden proces na wszystkich wątkach">Procesy silnika <input id="lc-proc" type="number" min="1" max="8"></label>
+            <label>Wątki na proces <input id="lc-threads" type="number" min="1"></label>
+            <label title="Pamięć tablicy transpozycji jednego procesu">Hash na proces (MB) <input id="lc-hash" type="number" min="16" step="64"></label>
+            <label title="Niższy priorytet: komputer zostaje responsywny do innej pracy, a szukanie korzysta z wolnej mocy">Priorytet procesów
+              <select id="lc-prio"><option value="normal">normalny</option><option value="below_normal">niższy niż normalny</option></select>
+            </label>
+          </div>
+          <div id="load-summary" class="load-summary"></div>
+          <div id="load-msg" class="small"></div>
+          <div class="row left"><button type="button" id="load-save" class="primary">Zapisz</button></div>
+          <p class="muted small">Zmiana działa od <b>następnego</b> szukania (trwające liczy dalej po staremu).
+            Weryfikacja wyników i analiza w oknie idą na jednym procesie ze wszystkimi wątkami profilu.
+            Gotowe profile liczą się ze sprzętu przy starcie szukania (Hash z wolnej w tej chwili pamięci).</p>
+        </div>
+      </div>
     </div>
   </section>
 </main>
@@ -301,5 +335,6 @@
 
 <script src="board.js"></script>
 <script src="app.js"></script>
+<script src="extra.js"></script>
 </body>
 </html>

@@ -209,3 +209,42 @@ dialog.export-open { min-width: 520px; }
 .calib-tbl { border-collapse: collapse; margin-top: 4px; }
 .calib-tbl td, .calib-tbl th { padding: 1px 8px; text-align: right; }
 label.inline { display: inline-flex; gap: 6px; align-items: center; }
+
+/* pasek „kod się zmienił” */
+.banner.warn { background: #4a3a1c; border-bottom-color: #8a6a2c; color: #f0c674; }
+
+/* gotowe zestawy ustawień */
+.presets { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin: 4px 0; }
+
+/* karta pułapki: liczba główna i szczegóły */
+.trap-meta .main-num { font-size: 13px; color: #8fd694; }
+.trap-meta .main-num b { font-size: 15px; }
+details.trap-more { font-size: 12px; margin: 2px 0 0; }
+details.trap-more > summary { cursor: pointer; color: var(--muted); width: max-content; }
+details.trap-more .trap-meta { margin-top: 2px; }
+
+/* mapa budżetu */
+details.budget-map { margin: 4px 0 8px; font-size: 12px; }
+details.budget-map > summary { cursor: pointer; }
+table.bmap { border-collapse: collapse; width: 100%; margin-top: 4px; }
+table.bmap th, table.bmap td { padding: 1px 6px; text-align: right; white-space: nowrap; }
+table.bmap th { color: var(--muted); font-weight: normal; }
+table.bmap td.l { text-align: left; white-space: normal; }
+table.bmap tr.over td { color: var(--warn); }
+table.bmap .bar { display: inline-block; height: 7px; background: var(--accent); vertical-align: middle; border-radius: 2px; }
+.opening { color: var(--muted); font-size: 11px; font-style: italic; }
+
+/* zakładka „Obciążenie” */
+.tab-load { margin-left: auto; }
+.load { display: flex; flex-direction: column; gap: 8px; max-width: 560px; }
+.load-presets { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+.load-preset { text-align: left; padding: 6px 8px; line-height: 1.4; }
+.load-preset b { display: block; }
+.load-preset.sel { border-color: var(--accent); background: #5b9bd522; }
+.load-custom input[type=number] { width: 90px; }
+.load-custom.off { opacity: .55; }
+.load-summary { font-size: 13px; }
+.load-meter { height: 8px; background: #0004; border-radius: 4px; overflow: hidden; margin: 3px 0 6px; }
+.load-meter div { height: 100%; background: var(--accent); }
+.load-meter.warn div { background: var(--warn); }
+.load-warn { color: var(--warn); font-size: 12px; }

@@ -2,6 +2,97 @@
 
 ## [Niewydane]
 
+### Przegląd 18.12.2026 – etap 2: obciążenie komputera i przygotowanie
+- **Kilka procesów silnika naraz** (`EnginePool` w `engine.py`): szukanie liczy kilka pozycji
+  równolegle na osobnych procesach Stockfisha; weryfikacja i analiza w oknie idą na jednym procesie
+  ze wszystkimi wątkami profilu. Dodatkowe procesy są zamykane po szukaniu. Pomiar
+  (`tests/bench_pool.py`, i7-14650HX, 8 pozycji, MultiPV 4, gł. 20): 1×23 – 36,7 s, 2×12 – 21,1 s
+  (1,74×), 4×6 – 11,0 s (3,35×).
+- **Zakładka „Obciążenie”** (`hardware.py`, `/api/system`): odczyt procesora (rdzenie wydajne
+  i energooszczędne), wątków i RAM; poziomy *Maksymalne* (wszystkie wątki, ~6 na proces), *Średnie*
+  (połowa wątków, nie więcej niż rdzenie P) i *Niskie* (1 proces, 2–4 wątki, niższy priorytet) oraz
+  *Własne ustawienia* (procesy, wątki na proces, Hash, priorytet) z podglądem „X z Y wątków,
+  Z GB z W GB RAM”. Ustawienia własne są przycinane do sprzętu (procesy × wątki ≤ wątki logiczne,
+  łączny Hash ≤ 70% RAM). Działa od następnego szukania; stare `engine_threads`/`engine_hash_mb`
+  w `config.local.json` nadal oznaczają jeden proces.
+- **Zakładka „Przygotowanie”** (`web/extra.js`, `routes_extra.py`, ścieżki `/api/x/…`):
+  - *Praktycznie vs silnik* – nasze ruchy w pozycji: ocena, wynik vs ludzie, zysk na 100 partii,
+    pułapki poniżej i udział budżetu;
+  - *Dossier przeciwnika* (`dossier.py`) – gdzie najczęściej dochodzi, gdzie wychodzi z teorii, gdzie
+    się mylił; punkty startu dodawane do kolejki szukań jednym kliknięciem;
+  - *Baza zadań Lichess* (`puzzles.py`) – import pliku `lichess_db_puzzle.csv.zst` pobranego przez
+    użytkownika; karty pułapek pokazują, czy błąd zaczyna prawdziwe zadanie, jego trudność i motywy;
+  - *Model DSC-23M* (`human.py`) – opcja dla partii klasycznych 2400+, po osobnej instalacji pakietu;
+    „auto” go nie wybiera, ma własną kalibrację.
+- **Motywy kary** na kartach pułapek (`motifs.py`: widełki, związanie, szpila, odsłonięcie, mat,
+  wisząca i złapana figura) z filtrem „Motyw kary”, oraz przycisk **„czy karę widać?”** (kara
+  widoczna od razu czy do zapamiętania – płytki silnik).
+- Książka przeciwnika: źródło „Lichess – explorer” (`/player`) i filtry tempa, daty i świeżości.
+- Testy: `tests/test_pool.py`, `tests/test_extra_features.py`; pomiar `tests/bench_pool.py`.
+
+### Przegląd 18.12.2026 – explorer, serwer, okno
+- **Koniec fałszywych TN:** explorer Lichess pyta o 60 ruchów zamiast 20 (18% odpowiedzi było
+  obciętych). Odpowiedź ma `complete` i `min_games`; ruch spoza obciętej listy to „< N partii”, a nie
+  TN. Zapamiętane odpowiedzi z 20 ruchami, które nie były obcięte, są używane dalej (bez ponownego
+  pytania Lichess).
+- Explorer ponawia zapytanie raz (po 2 s) przy błędzie 5xx i zerwanym połączeniu.
+- `/api/analyse` zawsze z limitem czasu (20 s), także gdy nic nie szuka; eksport PGN pisze mat jako
+  „mat” zamiast „+999.97”.
+- `/api/status`: `code_version` i `code_stale`; w oknie pasek „Kod programu się zmienił – uruchom
+  program ponownie”, a w podsumowaniu wyników wersja kodu, którym liczono szukanie.
+- **Mapa budżetu** w podsumowaniu: udział rodzin (4 półruchy) w przeanalizowanych pozycjach vs
+  dojście, z ostrzeżeniem przy udziale > 5× dojście (francuska 1098b3655b: 9.Na4 – 23% budżetu
+  przy dojściu 4%).
+- Nazwy debiutów (ECO) przy rodzinach – z zapamiętanych odpowiedzi explorera (`/api/openings`,
+  bez sieci).
+- Karta pułapki: jedna liczba główna (pkt / 100 partii) + dojście, błąd, kara; reszta w „Szczegółach”.
+- Zestawy ustawień: „Szybki przegląd”, „Noc”, „Pod przeciwnika”, „Linie główne”.
+- Zakładka „Drzewo” rysuje gałęzie przy rozwinięciu i ma jeden słuchacz zdarzeń (dotąd ~21 tys.);
+  synchronizacja z szachownicą korzysta z indeksu pozycji zamiast przeszukiwać cały HTML.
+- Odpytywanie szukania nie zatrzymuje się po jednym błędzie (ponawia z rosnącą przerwą, poddaje się
+  po 6 nieudanych próbach z rzędu); obok pozostałego czasu „+ weryfikacja ~X min”; telemetria
+  pogłębiania wg rodzin w podpowiedzi podsumowania.
+
+### Przegląd 18.12.2026 – szukanie i silnik
+- **Pogłębianie nie zalewa już poddrzewa bocznej gałęzi.** Francuska 1098b3655b: 9.Na4 (4% partii)
+  dostało 942 pozycje, 9.Qd2 (79%) – 177, przez jeden „jedyny ruch” (10.c3 strata 0,101 na gł. 22,
+  weryfikacja: 0,088). Teraz: (a) pogłębiamy najwyżej 4 półruchy za ostatnim dokładnym ruchem
+  przeciwnika, (b) z naszych pozycji tylko nasz najlepszy ruch (± 10 cp), (c) jedna rodzina
+  (4 półruchy) dostaje najwyżej 1/3 budżetu pogłębiania i najwyżej 4× swój udział w dojściu
+  (co najmniej 10 pozycji), (d) dokładny ruch liczy się, gdy najlepszy zły ruch traci ≥ 0,12
+  (zapas nad progiem 0,10). Każde z zabezpieczeń osobno zatrzymuje zalewanie z francuskiej
+  (odtworzenie: 9.Na4 899 → 0–20 pozycji). Telemetria: `deepened_families` (5 rodzin z największą
+  liczbą pogłębionych pozycji) i licznik `deep_family_cap`.
+- **Test regresji przez odtwarzanie zapisanych szukań** (`tests/replay_budget.py`): drzewo z pliku
+  wyników przechodzi przez logikę budżetu `Searcher` bez silnika (sekundy na szukanie); udziały
+  rodzin (prawdziwe / odtworzenie / pogłębianie / dojście), ostrzeżenie przy pogłębianiu rodziny
+  > 5× jej udział w dojściu, porównanie z inną wersją `search.py` (`--module`) i podmiana strat
+  (`--set-loss`, stan sprzed weryfikacji). Na 28 zapisanych szukaniach: przed zmianą zalewanie
+  w 1098b3655b (89% budżetu pogłębiania przy 0,4% dojścia), po zmianie żadnego.
+- **Głębokość od dojścia:** pełna `depth` od 10% dojścia, `depth − 2` dla 1–10%, niżej coraz płycej
+  do `depth_min` przy 0,1% (wcześniej pełna już od 1%; 69% pozycji liczyło się na pełnej gł.).
+- **Rzadkie ruchy przeciwnika płycej:** pełna głębokość tylko dla ruchów z p ≥ 5% i najlepszego
+  ruchu silnika; rzadsze oceniane płytszym MultiPV z przesunięciem ocen (licznik `opp_rare_shallow`).
+- **Trudne linie: jedna definicja momentu** – trudny moment (nieobalony) albo, w linii głównej, wąska
+  decyzja; liczba dokładnych ruchów w nagłówku liczy te same momenty, które są na liście, a wynik je
+  uwzględnia. Weryfikacja linii sprawdza wszystkie jej momenty.
+- **Ponowna ocena błędu bez mieszania głębokości:** do MultiPV weryfikacji idą też wszystkie ruchy ze
+  stratą < 0,15 grane w ≥ 3%; oceny ruchów spoza weryfikacji są przesuwane o zmianę oceny najlepszego
+  ruchu (jak przy płytkich ruchach), więc nieprzeliczony ruch nie zostanie „najlepszym”.
+- Podział budżetu, gdy zaczynamy my: odpowiedzi przeciwnika po naszym ruchu z największym budżetem
+  (dotąd po ruchu z największą wartością – np. h6 z 4,6% budżetu).
+- **Bezpieczny zapis wyników:** wynik trafia do pamięci przed zapisem, podmiana pliku jest ponawiana
+  (Windows: plik czytany przez okno albo antywirus), a gdy to nie pomoże – wyniki końcowe idą do
+  pliku `<id>-HHMMSS.json` (pole `saved_as` zadania).
+- **Wersja kodu w wynikach:** `chessprep/codever.py` (skrót plików `chessprep/*.py`); pole
+  `code_version` w wynikach i w `stats`.
+- Szacowany czas weryfikacji w postępie zadania: `verify_eta` (s; w trybie do godziny brak).
+- **Silnik:** domyślny Hash = min(4096 MB, 25% RAM) zamiast 512 MB (nadpisanie `engine_hash_mb`
+  w `config.local.json`); na Windows wyłączone dławienie mocy (EcoQoS) procesu silnika
+  (telemetria `eco_off`).
+- Fałszywe TN po stronie szukania: gdy Lichess obciął listę ruchów, a ruchu na niej nie ma, nowinka
+  nie jest TN, tylko ma `games_lt` (mniej partii niż najrzadszy ruch z listy).
+
 ### Dokładne linie (gałąź `dokladne-linie`)
 - Liczba dobrych ruchów przeciwnika liczona dokładnie także wtedy, gdy trzeci najlepszy ruch
   silnika jest już błędem; nowy trudny moment „1–2 dobre ruchy”.

@@ -62,6 +62,12 @@ run.py ──► okno pywebview ──► http://127.0.0.1:8777 (uvicorn + FastA
 | `explorer.py` | `LichessExplorer` (players/masters, token Bearer, cache SQLite 30 dni, twardy timeout 15 s, pauza 60 s po 429 lub zawieszeniu) i `Stats` (lokalny indeks + Lichess, scalanie źródeł). |
 | `search.py` | Algorytm (pkt 3), `SearchParams`, `Node`, `HumanPolicy`, `Searcher`, `JobManager` (kolejka, zapis częściowy, `data/searches/<id>.json`), `refutation()`, `validate_history()`. |
 | `study.py` | Budowa rozdziałów PGN z wyników (`build_chapters`) i eksport do studium Lichess (`export_to_lichess`, `token_info`). |
+| `hardware.py` | Sprzęt (`detect()`: rdzenie P/E na Windows, wątki, RAM) i profile obciążenia (`presets`, `validate`, `effective`, `summary` – czyste funkcje). Profil = `processes` × `threads` wątków, `hash_mb` na proces, `priority`. Używane przez `engine.current_profile()` / `search_pool()` przy starcie szukania. |
+| `codever.py` | Wersja kodu (skrót plików `chessprep/*.py`) – `code_version` w wynikach i pasek „uruchom ponownie”. |
+| `dossier.py` | Dossier przeciwnika z jego książki: najczęstsze pozycje z nami na ruchu, wyjścia z teorii (masters/baza), błędy (płytki silnik); ranking punktów startu. |
+| `puzzles.py` | Import bazy zadań Lichess (CSV / `.csv.zst`) do SQLite i dopasowanie błędów z pułapek do zadań (klucz EPD + ruch). |
+| `motifs.py` | Heurystyki motywów kary (widełki, związanie, szpila, odsłonięcie, mat, wisząca/złapana figura) i „widoczność kary” (płytki silnik). |
+| `routes_extra.py` | Endpointy `/api/x/…` dla powyższych trzech modułów i filtrów książki przeciwnika; podpięte w `server.py`. Okno: `web/extra.js` (zakładka „Przygotowanie”, owija `renderTraps`/`keepFn`/`syncResults` z `app.js`). |
 | `server.py` | Endpointy (pkt 5), eksport całego drzewa do PGN (`_tree_to_pgn`), gwiazdki/notatki, statystyki „w partiach”. |
 
 ## 3. Algorytm wyszukiwania
@@ -141,8 +147,11 @@ przeciwnika, w jego pozycjach (na ruchu jest przeciwnik): `p = (1−λ)·p + λ�
 * **Mniej zapytań o partie** (`_skip_sources`): gdy każda poprzednia pozycja w drzewie ma 0 partii na
   Lichess, tej nie pytamy (`lichess_skipped`; wyjątek – transpozycja spoza drzewa – dla wyników
   dopytuje `_fill_rarity`). Baza lokalna jest pytana zawsze (memmap, ułamek ms).
-* **Głębokość silnika** (`node_depth`): `depth` przy dojściu ≥ 1%, `depth_min` przy ≤ 0,1%,
-  pomiędzy – interpolacja logarytmiczna.
+* **Głębokość silnika** (`node_depth`): `depth` przy dojściu ≥ 10%, `depth − 2` przy 1–10%,
+  `depth_min` przy ≤ 0,1%, pomiędzy – interpolacja logarytmiczna (bez `depth_min` zawsze `depth`).
+  W pozycji przeciwnika pełną głębokość dostają tylko ruchy z p ≥ 5% i najlepszy ruch silnika;
+  rzadsze – płytsze MultiPV z ocenami przesuniętymi o różnicę oceny najlepszego ruchu
+  (`_shallow_extras`).
 * **Transpozycje** (`_add_child`): tablica `(epd, ply) → węzeł`; ta sama pozycja po tej samej
   liczbie półruchów to jeden węzeł z wieloma rodzicami (`parents`, `edge_p`). Linia (`path`)
   biegnie przez pierwszego rodzica; w eksporcie drzewa pozostałe krawędzie to „transpozycja”.
@@ -189,6 +198,19 @@ Liczone po `bpar`, niezmiennym rodzicu budżetowym (`parent` bywa przepinany prz
   ruchach przeciwnika `target` (przydział) obok faktycznego `share`.
 * Testy: `_synthetic` w `tests/test_reach_calib.py` (86/10/4% daje przy wyłączeniu 99,8/0,2/0,
   przy 0,7 – 77/14/9; wyczerpana gałąź oddaje przydział rodzeństwu).
+
+### Pogłębianie linii głównych (`precision_share`)
+Ostatnie `precision_share` (15%) budżetu idzie na pogłębianie linii głównych z dokładnymi ruchami
+przeciwnika (`_deepen`). Kandydat (`_deep_candidate`): otwarta pozycja na linii głównej, najwyżej
+`DEEP_WINDOW_PLIES` (4) półruchy za ostatnim pewnym dokładnym ruchem przeciwnika (`_deep_root_ok`:
+wąska decyzja, a najlepszy zły ruch traci ≥ `DEEP_ROOT_MARGIN` = 0,12), z naszych pozycji tylko po
+naszym najlepszym ruchu (± `DEEP_MY_TOL` = 10 cp). Klucz = dojście × 3^(liczba dokładnych ruchów).
+Jedna rodzina (4 półruchy) dostaje najwyżej 1/3 budżetu pogłębiania i najwyżej 4× swój udział
+w dojściu (`_family_reach_shares`: p ruchów przeciwnika, nasze ruchy wagami `w`; min. 10 pozycji).
+Telemetria: `stats.telemetry.deepened_families`, `counts.deepened`, `counts.deep_family_cap`.
+* Regresja: `tests/replay_budget.py` odtwarza zapisane szukania przez logikę budżetu bez silnika
+  (ruchy z pliku wyników, oceny naszych ruchów z pamięci ocen) i ostrzega, gdy pogłębianie rodziny
+  przekracza 5× jej udział w dojściu; `--module` porównuje z inną wersją `search.py`.
 
 ### Zabezpieczenia przed utykaniem (0.7)
 * Silnik: zob. `engine.py` w pkt 2. W `Searcher.run` błąd `EngineFailure` kończy rozwijanie, a

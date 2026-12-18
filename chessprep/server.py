@@ -1,9 +1,11 @@
 """Lokalny serwer HTTP (FastAPI) - backend okna aplikacji."""
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
+import threading
 import time
 from dataclasses import fields
 from pathlib import Path
@@ -21,6 +23,7 @@ from . import config as config_mod
 from . import databases as db_mod
 from . import engine as engine_mod
 from . import explorer as explorer_mod
+from . import hardware as hw_mod
 from . import human as human_mod
 from . import opponent as opponent_mod
 from .config import CONFIG, DATA_DIR, WEB_DIR
@@ -35,6 +38,55 @@ jobs = JobManager()
 _idx = db_mod.shared()
 _idx.on_ready = lambda: explorer_mod.shared().reload_local()
 _idx.on_release = lambda: explorer_mod.shared().release_local()
+
+
+# ------------------------------------------------------------------ wersja kodu
+
+PKG_DIR = Path(__file__).resolve().parent
+ANALYSE_MAX_TIME = 20.0  # s - analiza na żądanie na wspólnym silniku (gł. do 30) nie blokuje go dłużej
+_code_lock = threading.Lock()
+_code_cache: dict = {"key": None, "hash": None}
+
+
+def _code_hash_on_disk() -> str:
+    """Skrót plików chessprep/*.py na dysku; liczony ponownie tylko, gdy zmienił się
+    czas modyfikacji lub rozmiar któregoś pliku (zwykle samo ``stat`` - tanie)."""
+    files = sorted(PKG_DIR.glob("*.py"))
+    key = []
+    for f in files:
+        try:
+            st = f.stat()
+            key.append((f.name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    key = tuple(key)
+    with _code_lock:
+        if _code_cache["key"] == key:
+            return _code_cache["hash"]
+    h = hashlib.sha1()
+    for name, _, _ in key:
+        try:
+            data = (PKG_DIR / name).read_bytes().replace(b"\r\n", b"\n")
+        except OSError:
+            continue
+        h.update(name.encode() + b"\0" + data + b"\0")
+    digest = h.hexdigest()[:10]
+    with _code_lock:
+        _code_cache.update(key=key, hash=digest)
+    return digest
+
+
+_CODE_AT_START = _code_hash_on_disk()  # kod, który naprawdę działa (załadowany przy starcie)
+try:  # wersja z chessprep.codever (ta sama, którą szukanie zapisuje w wynikach) - wczytana od razu
+    from .codever import code_version as _codever
+    _CODE_VERSION = str(_codever())
+except Exception:  # noqa: BLE001 - bez modułu wersji działamy dalej
+    _CODE_VERSION = None
+
+
+def _code_version() -> str:
+    # skrót liczony tak samo jak w codever; gdy modułu brak - nasz skrót z chwili startu
+    return _CODE_VERSION or _CODE_AT_START or "unknown"
 
 
 @app.exception_handler(engine_mod.EngineMissing)
@@ -160,8 +212,8 @@ def analyse(fen: str, depth: int = 16, multipv: int = 3):
     multipv = max(1, min(6, multipv))
     if _search_running():  # osobny lekki silnik z limitem czasu - szukanie ma pierwszeństwo
         lines = engine_mod.live().analyse(b, depth=depth, multipv=multipv, max_time=engine_mod.LIVE_TIME)
-    else:
-        lines = engine_mod.shared().analyse(b, depth=depth, multipv=multipv)
+    else:  # zawsze z limitem - gł. 30 bez limitu potrafi zająć wspólny silnik na minuty
+        lines = engine_mod.shared().analyse(b, depth=depth, multipv=multipv, max_time=ANALYSE_MAX_TIME)
     return {"engine": engine_mod.shared().name, "lines": [
         {**l.as_dict(), "san": _san_pv(b, l.pv), "es_white": round(l.es(chess.WHITE), 3)} for l in lines]}
 
@@ -220,6 +272,29 @@ def stats(fen: str, elo_min: int = 1600, elo_max: int = 2000, lichess: bool = Tr
                 except ValueError:
                     m["san"] = m["uci"]
     return out
+
+
+class OpeningsReq(BaseModel):
+    paths: list[list[str]]  # dla każdej rodziny: FEN-y od początku do jej pozycji
+
+
+@app.post("/api/openings")
+def openings(req: OpeningsReq):
+    """Nazwy debiutów (ECO) dla rodzin - z pamięci explorera, bez pytania Lichess.
+    Dla każdej drogi: nazwa najgłębszej pozycji, która ją ma (dalsze pozycje zwykle nie mają)."""
+    lx = explorer_mod.shared().lichess
+    memo: dict[str, str | None] = {}
+    names = []
+    for path in req.paths[:200]:
+        name = ""
+        for fen in reversed(path[-40:]):
+            if fen not in memo:
+                memo[fen] = lx.cached_opening(fen)
+            if memo[fen]:
+                name = memo[fen]
+                break
+        names.append(name)
+    return {"names": names}
 
 
 # ------------------------------------------------------------------ wyszukiwanie
@@ -382,11 +457,8 @@ def _tree_to_pgn(result: dict) -> str:
     game.headers["Event"] = f"ChessPrep: {params['color']} {params['elo_min']}-{params['elo_max']}"
     game.headers["Annotator"] = f"ChessPrep (Stockfish + {result.get('human_model') or 'Maia-2'})"
 
-    def fmt_cp(cp):
-        if cp is None:
-            return "?"
-        side_cp = cp if params["color"] == "white" else -cp  # z perspektywy białych
-        return f"{side_cp / 100:+.2f}"
+    def fmt_cp(cp):  # z perspektywy białych; mat jak w eksporcie rozdziałów
+        return study_mod._fmt(cp, params["color"])
 
     def add(gnode, tnode):
         for ch in tnode["children"]:
@@ -399,7 +471,8 @@ def _tree_to_pgn(result: dict) -> str:
             if nv:
                 g.nags.add(chess.pgn.NAG_NOVELTY)
                 g.nags.add(chess.pgn.NAG_SPECULATIVE_MOVE)
-                parts.append("NOWINKA: " + ("nigdy nie grane" if nv.get("tn") else f"grane {nv['games']}×")
+                parts.append("NOWINKA: " + (f"grane < {nv['games_lt']}× (lista ruchów obcięta)" if nv.get("games_lt")
+                                            else "nigdy nie grane" if nv.get("tn") else f"grane {nv['games']}×")
                              + f" na {nv.get('parent_games') or 0} partii")
             # ruch przeciwnika, który był "trudnym momentem" w pozycji rodzica
             pm = tnode.get("moment")
@@ -691,12 +764,16 @@ def status():
         "maia3_installed": human_mod.maia3_installed(),
         "search_running": _search_running(),
         "queued": len(jobs.queued()),
+        "code_version": _code_version(),
+        "code_stale": _code_hash_on_disk() != _CODE_AT_START,
     }
 
 
 class SettingsReq(BaseModel):
     lichess_token: str | None = None
     human_model: str | None = None
+    load_profile: str | None = None       # "max" / "medium" / "low" / "custom"
+    load_custom: dict | None = None       # {"processes", "threads", "hash_mb", "priority"}
 
 
 @app.post("/api/settings")
@@ -714,7 +791,40 @@ def settings(req: SettingsReq):
             raise HTTPException(409, "Trwa wyszukiwanie - zmień model po jego zakończeniu")
         config_mod.save_local({"human_model": name})
         CONFIG["human_model"] = name
+    if req.load_profile is not None or req.load_custom is not None:
+        upd: dict = {}
+        if req.load_profile is not None:
+            if req.load_profile not in (*hw_mod.PROFILES, "custom"):
+                raise HTTPException(400, "Nieznany profil obciążenia")
+            upd["load_profile"] = req.load_profile
+        if req.load_custom is not None:
+            custom, _ = hw_mod.validate(req.load_custom, hw_mod.detect())
+            upd["load_custom"] = custom
+        config_mod.save_local(upd)  # działa od następnego szukania (search_pool przy starcie)
+        CONFIG.update(upd)
     return {"ok": True, "human_model": human_mod.shared().label}
+
+
+@app.get("/api/system")
+def system_info():
+    """Sprzęt, gotowe profile obciążenia, bieżące ustawienie i profil następnego szukania."""
+    hw = hw_mod.detect()
+    run = engine_mod.current_profile()
+    eng = engine_mod._shared
+    pres = hw_mod.presets(hw, eng.hash_mb if eng is not None and eng._engine is not None else 0)
+    running = next((j.load for j in jobs.jobs.values() if j.status == "running" and getattr(j, "load", None)), None)
+    return {
+        "hardware": hw,
+        "presets": {k: dict(v, summary=hw_mod.summary(dict(v, total_threads=v["processes"] * v["threads"],
+                                                            total_hash_mb=v["processes"] * v["hash_mb"]), hw))
+                    for k, v in pres.items()},
+        "setting": CONFIG.get("load_profile") or hw_mod.DEFAULT_PROFILE,
+        "custom": CONFIG.get("load_custom") or {},
+        "effective": dict(run, summary=hw_mod.summary(run, hw)),
+        "running": running,
+        "limits": {"max_processes": hw_mod.MAX_PROCESSES, "hash_ram_limit": hw_mod.HASH_RAM_LIMIT,
+                   "hash_max_mb": hw_mod.HASH_MAX_PROC_MB},
+    }
 
 
 # ------------------------------------------------------------------ przeciwnik
@@ -863,4 +973,5 @@ class _NoCacheStatic(StaticFiles):
         return resp
 
 
+app.include_router(__import__(f"{__package__}.routes_extra", fromlist=["router"]).router)  # dodatki: routes_extra.py
 app.mount("/", _NoCacheStatic(directory=WEB_DIR), name="web")

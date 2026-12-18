@@ -21,6 +21,7 @@ import chess
 import chess.engine
 
 from . import config as config_mod
+from . import hardware
 from .config import CONFIG, DATA_DIR, ROOT
 
 MATE_CP = 100_000
@@ -194,14 +195,94 @@ def probe(path: str, timeout: float = 20.0) -> str:
     raise EngineMissing(f"To nie wygląda na silnik UCI ({type(err).__name__ if err else 'brak odpowiedzi'})")
 
 
+PROCESS_SET_INFORMATION = 0x0200
+PROCESS_POWER_THROTTLING = 4             # PROCESS_INFORMATION_CLASS.ProcessPowerThrottling
+POWER_THROTTLING_EXECUTION_SPEED = 0x1   # ControlMask: decydujemy o dławieniu; StateMask 0 = bez dławienia
+
+
+def _disable_power_throttling(eng) -> bool | None:
+    """Windows 11 dławi procesy bez okna (EcoQoS: rdzenie E, niższe taktowanie) - silnik działa
+    w tle, więc bywa liczony wolniej. Wyłączamy to dla procesu silnika (SetProcessInformation).
+    Zwraca True/False (udało się / nie), None poza Windows. Nigdy nie rzuca wyjątku."""
+    if __import__("os").name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        pid = eng.protocol.transport.get_pid()
+
+        class _State(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
+                        ("StateMask", wintypes.ULONG)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        k32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(PROCESS_SET_INFORMATION, False, pid)
+        if not h:
+            return False
+        try:
+            st = _State(1, POWER_THROTTLING_EXECUTION_SPEED, 0)
+            return bool(k32.SetProcessInformation(h, PROCESS_POWER_THROTTLING, ctypes.byref(st),
+                                                  ctypes.sizeof(st)))
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001 - starszy Windows, brak uprawnień, inna wersja python-chess
+        return False
+
+
+NORMAL_PRIORITY_CLASS = 0x0020
+BELOW_NORMAL_PRIORITY_CLASS = 0x4000
+
+
+def _set_priority(eng, priority: str) -> bool | None:
+    """Priorytet procesu silnika ("normal" / "below_normal"): przy niskim obciążeniu komputer
+    zostaje responsywny do innej pracy. None poza Windows/bez wsparcia. Nigdy nie rzuca wyjątku."""
+    try:
+        pid = eng.protocol.transport.get_pid()
+        if __import__("os").name != "nt":
+            __import__("os").setpriority(__import__("os").PRIO_PROCESS, pid, 10 if priority == "below_normal" else 0)
+            return True
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.SetPriorityClass.restype = wintypes.BOOL
+        k32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(PROCESS_SET_INFORMATION, False, pid)
+        if not h:
+            return False
+        try:
+            cls = BELOW_NORMAL_PRIORITY_CLASS if priority == "below_normal" else NORMAL_PRIORITY_CLASS
+            return bool(k32.SetPriorityClass(h, cls))
+        finally:
+            k32.CloseHandle(h)
+    except Exception:  # noqa: BLE001 - brak uprawnień, inna wersja python-chess, system bez setpriority
+        return None
+
+
 class Engine:
-    def __init__(self, path: str | None = None, threads: int | None = None, hash_mb: int | None = None):
+    def __init__(self, path: str | None = None, threads: int | None = None, hash_mb: int | None = None,
+                 cache: "EvalCache | None" = None, priority: str = "normal"):
         self.path = path or resolve_engine_path()
-        self.threads = threads or CONFIG["engine_threads"]
-        self.hash_mb = hash_mb or CONFIG["engine_hash_mb"]
+        if threads is None or hash_mb is None:
+            prof = current_profile()
+            threads = threads or prof["total_threads"]
+            hash_mb = hash_mb or prof["hash_mb"]
+        self.threads = threads
+        self.hash_mb = hash_mb
+        self.priority = priority
         self._lock = threading.Lock()
         self._engine: chess.engine.SimpleEngine | None = None
-        self.cache = _cache_for(self.path)
+        # kilka procesów jednego szukania dzieli jedną pamięć ocen (jedno połączenie z blokadą)
+        self.cache = cache or _cache_for(self.path)
         self.name = Path(self.path).stem if self.path else "brak silnika"
         self.stop = None                 # obiekt z is_set(): przerwij bieżącą analizę (AnalysisStopped)
         self.restarts = 0                # ile razy silnik uruchomiono ponownie po awarii
@@ -211,16 +292,47 @@ class Engine:
         self.busy_seconds = 0.0          # łączny czas pracy silnika (telemetria)
         self.calls = 0
         self.cache_hits = 0
+        self.eco_off: bool | None = None  # Windows: wyłączone dławienie mocy (EcoQoS) procesu silnika
 
     def telemetry(self) -> dict:
         return {"calls": self.calls, "cache_hits": self.cache_hits, "busy_s": round(self.busy_seconds),
-                "restarts": self.restarts, "truncated": self.truncated, "last_error": self.last_error}
+                "restarts": self.restarts, "truncated": self.truncated, "last_error": self.last_error,
+                "hash_mb": self.hash_mb, "threads": self.threads, "processes": 1, "eco_off": self.eco_off}
+
+    def reconfigure(self, threads: int | None = None, hash_mb: int | None = None,
+                    priority: str | None = None) -> None:
+        """Nowe Threads/Hash/priorytet. Działający proces dostaje ``setoption`` (czeka na koniec
+        bieżącej analizy); gdy się nie uda - zostaje zamknięty i ruszy z nowymi ustawieniami."""
+        with self._lock:
+            opts = {}
+            if threads and threads != self.threads:
+                self.threads = threads
+                opts["Threads"] = threads
+            if hash_mb and hash_mb != self.hash_mb:
+                self.hash_mb = hash_mb
+                opts["Hash"] = hash_mb
+            new_pr = bool(priority) and priority != self.priority
+            if new_pr:
+                self.priority = priority
+            if self._engine is None:
+                return
+            try:
+                have = self._engine.options
+                opts = {k: v for k, v in opts.items() if k in have}
+                if opts:
+                    self._engine.configure(opts)
+                if new_pr:
+                    _set_priority(self._engine, self.priority)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[engine] Nie udało się zmienić ustawień silnika ({exc}) - uruchomię go ponownie")
+                self._kill()
 
     def _ensure(self) -> chess.engine.SimpleEngine:
         if self._engine is None:
             if not self.path:
                 raise EngineMissing("Nie wybrano silnika - wybierz go w ustawieniach (⚙).")
             self._engine = chess.engine.SimpleEngine.popen_uci(self.path, **_NO_WINDOW)
+            self.eco_off = _disable_power_throttling(self._engine)
             opts = self._engine.options
             cfg = {}
             if "Threads" in opts:
@@ -230,6 +342,8 @@ class Engine:
             if "UCI_ShowWDL" in opts:
                 cfg["UCI_ShowWDL"] = True
             self._engine.configure(cfg)
+            if self.priority != "normal":
+                _set_priority(self._engine, self.priority)
             self.name = self._engine.id.get("name", self.name)
         return self._engine
 
@@ -386,6 +500,142 @@ class Engine:
             if res:
                 out[mv.uci()] = res[0]
         return out
+
+
+SOLO_SPEEDUP_EXP = 0.2   # analiza na K× więcej wątków jest ok. K^0.2 razy szybsza (pomiar 1×23 vs 4×6)
+_PER_PROC = ("calls", "busy_s", "restarts", "truncated", "cache_hits")
+
+
+class EnginePool:
+    """Kilka procesów silnika jednego szukania. Wątek roboczy przypisany ``bind(i)`` analizuje
+    na procesie ``i``; pozostałe wątki (weryfikacja, wątek główny) - na procesie 0.
+
+    ``gate`` (blokada drzewa szukania): wątek roboczy oddaje ją na czas analizy i bierze z
+    powrotem po niej - zmiany w drzewie idą po kolei, a silniki liczą równolegle.
+    ``parallel(True)`` - proces 0 ma ``threads`` wątków jak pozostałe; ``parallel(False)`` - proces
+    0 liczy sam na wszystkich wątkach profilu (etapy jednowątkowe, np. weryfikacja)."""
+
+    def __init__(self, engines: list, profile: dict | None = None):
+        self.engines = list(engines)
+        self.size = len(self.engines)
+        self.profile = profile or {}
+        self.gate = None
+        self._local = threading.local()
+        self._start = [self._snap(e) for e in self.engines]
+        per = self.profile.get("threads")
+        self.par_threads = per or getattr(self.engines[0], "threads", None)
+        self.solo_threads = self.profile.get("total_threads") or self.par_threads
+
+    @staticmethod
+    def _snap(e) -> dict:
+        fn = getattr(e, "telemetry", None)
+        try:
+            return fn() if callable(fn) else {}
+        except Exception:  # noqa: BLE001
+            return {}
+
+    # przypisanie wątków do procesów
+    def bind(self, i: int | None) -> None:
+        self._local.idx = i
+
+    def current(self):
+        i = getattr(self._local, "idx", None)
+        return self.engines[i or 0], i is not None
+
+    def analyse(self, board, *args, **kw):
+        eng, bound = self.current()
+        gate = self.gate if bound else None
+        if gate is not None:
+            gate.release()
+        try:
+            return eng.analyse(board, *args, **kw)
+        finally:
+            if gate is not None:
+                gate.acquire()
+
+    def parallel(self, on: bool) -> None:
+        e0 = self.engines[0]
+        n = self.par_threads if on else self.solo_threads
+        if n and hasattr(e0, "reconfigure"):
+            e0.reconfigure(threads=n)
+
+    def close_extra(self) -> None:
+        """Zamyka procesy 1..K-1 (proces 0 to wspólny silnik programu - zostaje)."""
+        for e in self.engines[1:]:
+            try:
+                e.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # zachowanie jak jeden silnik (atrybuty czytane przez Searcher)
+    @property
+    def name(self) -> str:
+        return getattr(self.engines[0], "name", "silnik")
+
+    @property
+    def stop(self):
+        return getattr(self.engines[0], "stop", None)
+
+    @stop.setter
+    def stop(self, value) -> None:
+        for e in self.engines:
+            e.stop = value
+
+    @property
+    def truncated(self) -> int:
+        return sum(getattr(e, "truncated", 0) for e in self.engines)
+
+    @property
+    def _times(self) -> list:
+        """Czasy analiz przeliczone na proces 0 liczący sam (oszacowanie czasu weryfikacji)."""
+        f = max(1, self.size) ** SOLO_SPEEDUP_EXP
+        return [t / f for e in self.engines for t in list(getattr(e, "_times", []) or [])]
+
+    def telemetry(self) -> dict:
+        snaps = [self._snap(e) for e in self.engines]
+        out: dict = {}
+        for k in _PER_PROC:
+            out[k] = sum(s.get(k, 0) or 0 for s in snaps)
+        out["last_error"] = next((s.get("last_error") for s in snaps if s.get("last_error")), None)
+        out["hash_mb"] = self.profile.get("hash_mb") or snaps[0].get("hash_mb")
+        out["threads"] = self.par_threads
+        out["processes"] = self.size
+        eco = [s.get("eco_off") for s in snaps if s.get("eco_off") is not None]
+        out["eco_off"] = all(eco) if eco else None
+        out["per_process"] = [{k: (s.get(k, 0) or 0) - (s0.get(k, 0) or 0) for k in _PER_PROC}
+                              for s, s0 in zip(snaps, self._start)]
+        return out
+
+
+def current_profile() -> dict:
+    """Profil obciążenia, którego użyje następne szukanie (procesy, wątki, Hash, priorytet)."""
+    hw = hardware.detect()
+    run = _shared.hash_mb if _shared is not None and _shared._engine is not None else 0
+    if "load_profile" not in config_mod.LOCAL_KEYS and (
+            {"engine_threads", "engine_hash_mb"} & config_mod.LOCAL_KEYS):
+        # starsze ręczne ustawienie w config.local.json - jeden proces jak dotąd
+        d, notes = hardware.validate({"processes": 1, "threads": CONFIG.get("engine_threads"),
+                                      "hash_mb": CONFIG.get("engine_hash_mb")}, hw)
+        d.update(profile="config", label="Ustawienia z config.local.json", notes=notes,
+                 total_threads=d["threads"], total_hash_mb=d["hash_mb"])
+        return d
+    return hardware.effective(CONFIG, hw, engine_hash_mb=run)
+
+
+def search_pool(profile: dict | None = None):
+    """Silnik(i) do szukania wg profilu: wspólny silnik dostaje ustawienia profilu (Threads =
+    wszystkie wątki profilu, Hash na proces, priorytet); przy kilku procesach - EnginePool
+    z dodatkowymi procesami (zamykanymi po szukaniu przez ``close_extra``). Zwraca (silnik, profil)."""
+    prof = profile or current_profile()
+    main = shared()
+    main.reconfigure(threads=prof["total_threads"], hash_mb=prof["hash_mb"], priority=prof["priority"])
+    if prof["processes"] <= 1 or not main.path:
+        return main, prof
+    extra = [Engine(main.path, threads=prof["threads"], hash_mb=prof["hash_mb"], cache=main.cache,
+                    priority=prof["priority"]) for _ in range(prof["processes"] - 1)]
+    for e in extra:
+        e.name = main.name
+    return EnginePool([main] + extra, prof), prof
 
 
 _shared: Engine | None = None

@@ -1,0 +1,27 @@
+/* ChessPrep - dodatki (extra.js) */
+.x-row { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; cursor: default; }
+.x-row .x-puz { flex-basis: 100%; color: #c9d3dd; }
+.x-row .x-puz a { color: #9cc8f0; margin-left: 4px; }
+.x-chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.x-chip { background: #5b9bd526; color: #b9d6f2; border: 1px solid transparent; border-radius: 10px; padding: 0 7px;
+  font-size: 11px; line-height: 17px; cursor: pointer; }
+span.x-chip { cursor: default; }
+.x-chip.on { border-color: var(--accent); background: #5b9bd555; color: #fff; }
+.x-chip.x-m-mate, .x-chip.x-m-mate_threat { background: #e0574a33; color: #ff9a90; }
+.x-chip.x-m-fork, .x-chip.x-m-double_check { background: #9b59b633; color: #d2a8ea; }
+.x-chip.x-m-pin, .x-chip.x-m-skewer, .x-chip.x-m-discovered { background: #d9a44133; color: #f0c674; }
+.x-chip.x-m-hanging, .x-chip.x-m-trapped, .x-chip.x-m-material, .x-chip.x-m-promotion { background: #4caf5026; color: #9ad69c; }
+.x-motifbar { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin: 4px 0 6px; }
+.x-motifbar .x-vis-all { margin-left: auto; }
+.x-sec { margin: 6px 0 10px; }
+.x-sec > summary { cursor: pointer; font-weight: 600; padding: 3px 0; }
+.x-form { flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.x-table { border-collapse: collapse; width: 100%; margin: 4px 0 8px; font-size: 12px; }
+.x-table th, .x-table td { padding: 3px 6px; text-align: right; border-bottom: 1px solid #ffffff12; vertical-align: top; }
+.x-table th { color: var(--muted); font-weight: 500; }
+.x-table .l { text-align: left; }
+.x-table .nowrap { white-space: nowrap; }
+.x-table .bar { display: inline-block; height: 7px; background: var(--accent); border-radius: 2px; vertical-align: middle; }
+.x-table tr.x-cur td { background: #5b9bd522; }
+.x-pre { background: var(--panel2); padding: 6px 8px; border-radius: 4px; white-space: pre-wrap; word-break: break-all; user-select: all; }
+#x-dossier h4 { margin: 8px 0 2px; }
