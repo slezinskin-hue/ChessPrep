@@ -1724,7 +1724,7 @@ async function loadStatus() {
     $("#status").innerHTML = [
       `<span class="${s.engine_path_ok ? "ok" : "bad"}" title="${s.engine_path || ""}">${s.engine_path_ok ? s.engine : "brak silnika"}</span>`,
       `<span class="${dbOk ? "ok" : db.building.running ? "warn" : db.pgn ? "bad" : "warn"}" title="${db.pgn || ""}">${dbLabel(db, s.index_available)}</span>`,
-      `<span class="${s.maia_error ? "bad" : "ok"}" title="Model ludzkich ruchów">${esc(s.human_model || "Maia-2")}${s.maia_loaded ? "" : " (ładuje się przy 1. użyciu)"}</span>`,
+      `<span class="${s.maia_error ? "bad" : "ok"}" title="Model ludzkich ruchów${classicalModel(s) ? ` – partie online: ${esc(s.human_model)}, partie klasyczne (Masters, baza lokalna): ${esc(s.human_model_classical)}` : ""}">${esc(s.human_model || "Maia-2")}${classicalModel(s) ? ` / ${esc(shortModel(s.human_model_classical))}` : ""}${s.maia_loaded ? "" : " (ładuje się przy 1. użyciu)"}</span>`,
       `<span class="${!s.lichess_token ? "bad" : s.lichess_error ? "warn" : "ok"}">Lichess${s.lichess_token ? "" : ": brak tokenu"}</span>`,
     ].join("");
     $("#set-info").textContent = s.lichess_error ? "Ostatni błąd Lichess: " + s.lichess_error : (s.lichess_token ? "Token ustawiony." : "Brak tokenu - statystyki Lichess wyłączone.");
@@ -1742,9 +1742,17 @@ async function loadStatus() {
   }
 }
 
+// Przy „auto” partie klasyczne liczy inny model (DSC-23M) - wtedy pokazujemy oba.
+function classicalModel(s) {
+  return (s.human_model_setting || "auto") === "auto" && s.human_model_classical && s.human_model_classical !== s.human_model;
+}
+function shortModel(label) { return String(label || "").replace(/\s*\(.*\)\s*$/, ""); }
+
 function renderSettings(s) {
   if (document.activeElement !== $("#set-human")) $("#set-human").value = s.human_model_setting || "auto";
-  $("#set-human-info").innerHTML = `Używany model: <b>${esc(s.human_model || "")}</b>.` +
+  $("#set-human-info").innerHTML = (classicalModel(s)
+    ? `Używany model: <b>${esc(s.human_model || "")}</b> przy statystykach graczy Lichess, <b>${esc(s.human_model_classical)}</b> przy partiach klasycznych (Masters, baza lokalna, kalibracja) – lepiej przewiduje ruchy w partiach OTB (pomiar na bazie: docs/DSC-vs-Maia3.md).`
+    : `Używany model: <b>${esc(s.human_model || "")}</b>.`) +
     (s.maia3_installed ? "" : ` Maia-3 nie jest zainstalowana – zobacz README („Maia-3”).`) +
     (s.maia_error ? `<br><span class="badtxt">${esc(s.maia_error)}</span>` : "");
   const eng = $("#set-engine");

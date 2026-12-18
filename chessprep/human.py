@@ -12,14 +12,17 @@ Oba modele przewidują, jaki ruch zagra człowiek o danym rankingu.
 
 * **DSC-23M** (pakiet ``chessds_dsc``, ChessDS 2026, kod GPL-3.0, wagi CC BY 4.0) - Chessformer
   dostrojony na klasycznych partiach OTB graczy 2400+ (60,6% trafień vs 57,6% Mai-3 79M w tej
-  grupie). Opcja do przygotowania partii klasycznych przeciw silnym graczom. Używamy tylko jego
-  rozkładu ruchów (nigdy głowy WDL); ranking ten sam dla obu stron, tempo "classical", FIDE.
+  grupie wg autorów; na TeraBazie lepszy od Mai-3 79M w każdym przedziale rankingu 1400-2700).
+  Używamy tylko jego rozkładu ruchów (nigdy głowy WDL); ranking ten sam dla obu stron, rodzaj
+  rankingu (FIDE / Lichess) i tempo z populacji szukania (``context_for``).
   Wagi (~90 MB) pobierają się do ``models/dsc`` dopiero przy pierwszym użyciu. Instalacja:
   ``.venv\\Scripts\\python -m pip install "git+https://github.com/ChessDS/chessds-dsc.git@v1"``
 
 Wybór modelu: ``human_model`` w konfiguracji: "auto" (najlepsza dostępna: Maia-3 79M, jeśli
 Maia-3 jest zainstalowana, inaczej Maia-2), "maia2", "maia3-5m", "maia3-23m", "maia3-79m",
-"dsc-23m" (tylko na wyraźny wybór - "auto" go nie wybiera).
+"dsc-23m". "auto" wybiera model wg populacji szukania (``context_for``): DSC-23M dla partii
+klasycznych z rankingiem FIDE (baza lokalna, Masters), Maia-3 79M dla graczy Lichess - pomiar
+w docs/DSC-vs-Maia3.md.
 Gdy większego modelu Mai-3 nie da się załadować (np. brak sieci przy pierwszym pobraniu wag),
 program próbuje kolejno mniejszych (79M → 23M → 5M), a na końcu Mai-2.
 """
@@ -35,7 +38,7 @@ from .config import CONFIG, ROOT
 MAIA_MIN, MAIA_MAX = 1100, 2000       # Maia-2
 MAIA3_MIN, MAIA3_MAX = 600, 2600      # Maia-3 (zakres danych treningowych)
 MODELS = {"maia2": "Maia-2", "maia3-5m": "Maia-3 (5M)", "maia3-23m": "Maia-3 (23M)",
-          "maia3-79m": "Maia-3 (79M)", "dsc-23m": "DSC-23M (klasyczne OTB 2400+)"}
+          "maia3-79m": "Maia-3 (79M)", "dsc-23m": "DSC-23M (partie klasyczne OTB)"}
 DSC_MIN, DSC_MAX = 1000, 2900          # DSC: ranking FIDE; poniżej ~2200 model jest niesprawdzony
 DSC_INSTALL = '.venv\\Scripts\\python -m pip install "git+https://github.com/ChessDS/chessds-dsc.git@v1"'
 
@@ -57,6 +60,25 @@ def dsc_installed() -> bool:
         return importlib.util.find_spec("chessds_dsc") is not None
     except Exception:
         return False
+
+
+DSC_SPEEDS = {"bullet": "bullet", "blitz": "blitz", "rapid": "rapid", "classical": "classical",
+              "correspondence": "classical"}
+
+
+def context_for(use_local_db: bool = True, use_lichess: bool = False, lichess_source: str = "masters",
+                speeds: list[str] | None = None) -> dict:
+    """Populacja, dla której przewidujemy ruchy (DSC bierze pod uwagę rodzaj rankingu i tempo;
+    Maia je pomija): statystyki graczy Lichess -> rankingi Lichess i wybrane tempa (średnia po
+    nich), inaczej (baza lokalna OTB, Masters) -> FIDE, partie klasyczne. Ranking 2000 na Lichess
+    to mniej więcej 1700-1800 FIDE, więc bez tego DSC przeszacowałby siłę graczy online."""
+    if use_lichess and lichess_source in ("players", "both"):
+        tcs = sorted({DSC_SPEEDS[x] for x in (speeds or []) if x in DSC_SPEEDS}) or ["blitz", "rapid"]
+        return {"rating_system": "lichess", "time_control": tcs}
+    return {"rating_system": "fide", "time_control": ["classical"]}
+
+
+FIDE_CONTEXT = {"rating_system": "fide", "time_control": ["classical"]}
 
 
 def _sample_elos(lo: int, hi: int, a: int, b: int) -> list[int]:
@@ -137,7 +159,7 @@ class Maia:
         return _sample_elos(elo_min, elo_max, MAIA_MIN, MAIA_MAX)
 
     def probs(self, board: chess.Board, elo_min: int, elo_max: int,
-              history: list[chess.Board] | None = None) -> dict[str, float]:
+              history: list[chess.Board] | None = None, context: dict | None = None) -> dict[str, float]:
         """Prawdopodobieństwa ruchów (UCI -> p) dla gracza na ruchu - średnia po kilku
         rankingach z zakresu. ``history`` (poprzednie pozycje) Maia-2 nie używa."""
         if board.is_game_over():
@@ -292,11 +314,11 @@ class Maia3:
         return tuple(b.epd() for b in (history or [])[-(self._cfg.history - 1):]) if self._cfg else ()
 
     def probs(self, board: chess.Board, elo_min: int, elo_max: int,
-              history: list[chess.Board] | None = None) -> dict[str, float]:
+              history: list[chess.Board] | None = None, context: dict | None = None) -> dict[str, float]:
         if board.is_game_over() or not self.load():
             return {}
         if self.fallback is not None:
-            return self.fallback.probs(board, elo_min, elo_max, history)
+            return self.fallback.probs(board, elo_min, elo_max, history, context)
         key = ("p", board.epd(), elo_min, elo_max, self._hist_key(history))
         hit = self._cache.get(key)
         if hit is not None:
@@ -322,8 +344,9 @@ class Maia3:
 class DSC:
     """DSC-23M (pakiet ``chessds_dsc``): tylko rozkład ruchów (polityka), nigdy WDL.
 
-    Ranking: ten sam dla obu graczy (średnia po kilku punktach z zakresu, jak przy Mai), tempo
-    "classical", system FIDE (na tym model był dostrajany). Historia pozycji: odtwarzamy ruchy
+    Ranking: ten sam dla obu graczy (średnia po kilku punktach z zakresu, jak przy Mai); rodzaj
+    rankingu i tempo z ``context`` (``context_for``: FIDE / klasyczne dla bazy OTB i Masters,
+    Lichess / wybrane tempa dla graczy Lichess). Historia pozycji: odtwarzamy ruchy
     z ``history`` (do 7 poprzednich pozycji), żeby model widział, skąd przyszła pozycja.
     Gdy model się nie ładuje (brak pakietu, sieci przy pierwszym pobraniu wag), zapytania
     obsługuje Maia (najlepsza dostępna), a błąd zostaje w ``error``."""
@@ -399,21 +422,26 @@ class DSC:
         return b
 
     def probs(self, board: chess.Board, elo_min: int, elo_max: int,
-              history: list[chess.Board] | None = None) -> dict[str, float]:
+              history: list[chess.Board] | None = None, context: dict | None = None) -> dict[str, float]:
         if board.is_game_over() or not self.load():
             return {}
         if self.fallback is not None:
-            return self.fallback.probs(board, elo_min, elo_max, history)
+            return self.fallback.probs(board, elo_min, elo_max, history, context)
         elos = _sample_elos(elo_min, elo_max, DSC_MIN, DSC_MAX)
+        ctx = context or {"rating_system": "fide", "time_control": ["classical"]}
+        tcs = list(ctx.get("time_control") or ["classical"])
+        rs = ctx.get("rating_system") or "fide"
+        if len(tcs) > 1 and len(elos) > 2:  # najwyżej ~6 zapytań na pozycję
+            elos = [elos[0], elos[-1]]
         hk = tuple(b.epd() for b in (history or [])[-7:])
-        key = (board.epd(), tuple(elos), hk)
+        key = (board.epd(), tuple(elos), hk, rs, tuple(tcs))
         hit = self._cache.get(key)
         if hit is not None:
             return hit
         from chessds_dsc.predictor import PositionInput
         b = self._with_history(board, history)
-        items = [PositionInput(b, white_elo=e, black_elo=e, time_control="classical", rating_system="fide")
-                 for e in elos]
+        items = [PositionInput(b, white_elo=e, black_elo=e, time_control=tc, rating_system=rs)
+                 for e in elos for tc in tcs]
         with self._lock:
             preds = self._model.predict_batch(items)
         out: dict[str, float] = {}
@@ -428,11 +456,19 @@ class DSC:
 
 _shared = None
 _shared_name: str | None = None
+_instances: dict = {}
+CLASSICAL_MODEL = "dsc-23m"   # "auto" dla partii klasycznych FIDE (baza lokalna OTB, Masters)
 
 
-def resolve_name(name: str | None = None) -> str:
+def resolve_name(name: str | None = None, context: dict | None = None) -> str:
+    """Model do użycia. "auto": DSC-23M, gdy populacja to partie klasyczne z rankingiem FIDE
+    (``context`` z ``context_for``) i DSC jest zainstalowany, inaczej Maia-3 79M (Maia-2 bez Mai-3).
+    Pomiar na TeraBazie (2000 pozycji, docs/DSC-vs-Maia3.md): DSC lepiej przewiduje zagrany ruch
+    we wszystkich przedziałach rankingu 1400-2700; na partiach online nie był sprawdzany."""
     name = (name or CONFIG.get("human_model") or "auto").lower()
     if name == "auto":
+        if context and context.get("rating_system") == "fide" and dsc_installed():
+            return CLASSICAL_MODEL
         return BEST_MODEL if maia3_installed() else "maia2"
     if name.startswith("maia3") and not maia3_installed():
         return "maia2"
@@ -441,12 +477,22 @@ def resolve_name(name: str | None = None) -> str:
     return name if name in MODELS else "maia2"
 
 
-def shared():
-    """Wspólny model ludzkich ruchów (wg ustawienia ``human_model``)."""
+def _make(name: str):
+    return Maia() if name == "maia2" else DSC(name) if name.startswith("dsc") else Maia3(name)
+
+
+def shared(context: dict | None = None):
+    """Wspólny model ludzkich ruchów (wg ustawienia ``human_model``; przy "auto" także wg
+    populacji ``context``). Bez ``context`` - model domyślny (do okna i statusu)."""
     global _shared, _shared_name
-    name = resolve_name()
+    name = resolve_name(None, context)
+    if context is not None:
+        inst = _shared if _shared_name == name else _instances.get(name)
+        if inst is None:
+            inst = _instances[name] = _make(name)
+        return inst
     if _shared is None or _shared_name != name:
-        _shared = Maia() if name == "maia2" else DSC(name) if name.startswith("dsc") else Maia3(name)
+        _shared = _instances.pop(name, None) or _make(name)
         _shared_name = name
     return _shared
 
@@ -455,3 +501,4 @@ def reset_shared() -> None:
     """Następne ``shared()`` utworzy model od nowa (np. po pobraniu nowych wag)."""
     global _shared, _shared_name
     _shared, _shared_name = None, None
+    _instances.clear()

@@ -250,9 +250,10 @@ def stats(fen: str, elo_min: int = 1600, elo_max: int = 2000, lichess: bool = Tr
         out["lichess"] = st.lichess_query(b, elo_min, elo_max, speeds.split(","), source)
         out["lichess_error"] = st.lichess.error
     if maia:
-        hm = human_mod.shared()
+        ctx = human_mod.context_for(True, lichess, source, speeds.split(","))
+        hm = human_mod.shared(ctx)
         hist = _history_boards(hist_fen, hist_moves, fen)
-        probs = hm.probs(b, elo_min, elo_max, hist)
+        probs = hm.probs(b, elo_min, elo_max, hist, ctx)
         out["maia"] = [{"uci": u, "san": b.san(chess.Move.from_uci(u)), "p": round(p, 4)}
                        for u, p in list(probs.items())[:12]]
         out["maia_error"] = hm.error
@@ -391,7 +392,8 @@ def calibrate_start(req: CalibReq):
 @app.get("/api/calibration")
 def calibration_info(elo_min: int = 2000, elo_max: int = 2600):
     """Pomiary na bazie i to, który pasuje do bieżącego modelu i rankingu."""
-    model = getattr(human_mod.shared(), "name", "maia2")
+    # kalibracja mierzy na lokalnej bazie (OTB, FIDE) - przy "auto" to model partii klasycznych
+    model = getattr(human_mod.shared(human_mod.FIDE_CONTEXT), "name", "maia2")
     key, _ = calib_mod.find_measured(calib_mod._load(), model, elo_min, elo_max)
     all_m = calib_mod.measured_info()
     job = next((j for j in jobs.jobs.values() if getattr(j.params, "kind", "") == "calibration"
@@ -760,6 +762,7 @@ def status():
         "maia_loaded": maia.loaded,
         "maia_error": maia.error,
         "human_model": maia.label,
+        "human_model_classical": human_mod.shared(human_mod.FIDE_CONTEXT).label,
         "human_model_setting": CONFIG.get("human_model", "auto"),
         "maia3_installed": human_mod.maia3_installed(),
         "search_running": _search_running(),

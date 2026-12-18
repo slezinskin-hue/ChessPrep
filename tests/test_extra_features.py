@@ -377,6 +377,54 @@ def test_dsc_history_and_resolve():
         H.CONFIG["human_model"] = saved
 
 
+def test_dsc_context_from_search_source():
+    assert H.context_for(True, False, "players") == {"rating_system": "fide", "time_control": ["classical"]}
+    assert H.context_for(True, True, "masters") == {"rating_system": "fide", "time_control": ["classical"]}
+    c = H.context_for(False, True, "players", ["blitz", "correspondence", "blitz"])
+    assert c == {"rating_system": "lichess", "time_control": ["blitz", "classical"]}
+    assert H.context_for(True, True, "both", [])["time_control"] == ["blitz", "rapid"]
+
+    class Fake:  # DSC bez modelu: sprawdzamy, co trafia do predict_batch
+        def __init__(self):
+            self.items = []
+
+        def predict_batch(self, items):
+            self.items += items
+            return [type("P", (), {"moves": {"e2e4": 1.0}})() for _ in items]
+    d = H.DSC()
+    d._model = Fake()
+    d.probs(chess.Board(), 1800, 2100, None, c)
+    got = {(i.white_elo, i.time_control, i.rating_system) for i in d._model.items}
+    # dwa tempa -> skrajne rankingi zakresu, każdy w obu tempach, ranking Lichess
+    assert got == {(1800, "blitz", "lichess"), (1800, "classical", "lichess"),
+                   (2100, "blitz", "lichess"), (2100, "classical", "lichess")}, got
+
+
+def test_auto_model_by_population():
+    saved, inst = H.CONFIG.get("human_model"), H.dsc_installed
+    online = H.context_for(True, True, "players", ["blitz"])
+    try:
+        H.CONFIG["human_model"] = "auto"
+        H.dsc_installed = lambda: True
+        assert H.resolve_name(None, H.FIDE_CONTEXT) == "dsc-23m"
+        assert H.resolve_name(None, H.context_for(True, True, "masters")) == "dsc-23m"
+        assert H.resolve_name(None, online) != "dsc-23m"
+        assert H.resolve_name() != "dsc-23m"          # okno / status: model domyślny
+        H.reset_shared()
+        a, b = H.shared(H.FIDE_CONTEXT), H.shared(online)
+        assert isinstance(a, H.DSC) and not isinstance(b, H.DSC)
+        assert H.shared(H.FIDE_CONTEXT) is a           # jedna instancja na model
+        H.CONFIG["human_model"] = "maia3-23m"           # ręczny wybór wygrywa z populacją
+        assert H.resolve_name(None, H.FIDE_CONTEXT) in ("maia3-23m", "maia2")
+        H.dsc_installed = lambda: False
+        H.CONFIG["human_model"] = "auto"
+        assert H.resolve_name(None, H.FIDE_CONTEXT) != "dsc-23m"
+    finally:
+        H.CONFIG["human_model"] = saved
+        H.dsc_installed = inst
+        H.reset_shared()
+
+
 if __name__ == "__main__":
     fails = 0
     for name, fn in list(globals().items()):

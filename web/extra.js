@@ -474,13 +474,15 @@
     if (!box) return;
     let r;
     try { r = await api("/api/x/models"); } catch (_) { return; }
-    box.innerHTML = `<p class="muted">DSC-23M (ChessDS, 2026) przewiduje ruchy silnych graczy w partiach klasycznych OTB (2400+): trafia 60,6% ruchów
-      wobec 57,6% Mai-3 79M w tej grupie. Dobry do przygotowania partii klasycznych z silnymi przeciwnikami; poniżej ~2200 i w szybszych
-      tempach jest niesprawdzony. Używamy tylko jego rozkładu ruchów (bez przewidywania wyniku). Ma osobną kalibrację (klucz „dsc-23m”).
+    box.innerHTML = `<p class="muted">DSC-23M (ChessDS, 2026) – model ruchów uczony na partiach klasycznych OTB. Pomiar na Twojej bazie
+      (2000 pozycji z TeraBazy, rankingi 1400–2700, docs/DSC-vs-Maia3.md): lepiej niż Maia-3 79M przewiduje zagrany ruch w każdym
+      przedziale rankingu (top-1 56% wobec 53%), a pozycje, w których ludzie się mylą, rozpoznaje tak samo dobrze. Dlatego ustawienie
+      „automatycznie” używa go przy partiach klasycznych (Masters, baza lokalna, kalibracja), a Mai-3 przy statystykach graczy Lichess –
+      na partiach online DSC nie był sprawdzany. Używamy tylko jego rozkładu ruchów. Ma osobną kalibrację (klucz „dsc-23m”).
       Kod GPL-3.0, wagi CC BY 4.0 (Albert W. Hamood / ChessDS).</p>
       ${r.dsc_installed
-        ? `<p class="goodtxt">Pakiet zainstalowany. Wagi (~90 MB) pobiorą się do models/dsc przy pierwszym użyciu.</p>
-           <button type="button" class="small" data-xact="dsc-select">Używaj DSC-23M</button>`
+        ? `<p class="goodtxt">Pakiet zainstalowany. Wagi (~90 MB) pobierają się do models/dsc przy pierwszym użyciu.</p>
+           <button type="button" class="small" data-xact="dsc-select" title="Także przy statystykach graczy Lichess (zamiast „automatycznie”)">Używaj DSC-23M zawsze</button>`
         : `<p>Pakiet nie jest zainstalowany. Instalacja (w folderze programu, potem uruchom program ponownie):</p><pre class="x-pre">${e(r.dsc_install)}</pre>`}
       <div id="x-dsc-msg" class="small"></div>`;
   }
@@ -500,7 +502,7 @@
     if (sel && !sel.querySelector('option[value="dsc-23m"]')) {
       const o = document.createElement("option");
       o.value = "dsc-23m";
-      o.textContent = "DSC-23M (klasyczne OTB 2400+, osobna instalacja)";
+      o.textContent = "DSC-23M (zawsze, także gracze Lichess)";
       sel.appendChild(o);
     }
   }

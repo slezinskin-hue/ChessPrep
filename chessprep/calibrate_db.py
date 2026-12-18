@@ -90,7 +90,7 @@ def run(job) -> dict:
     pgn = active_pgn()
     if not pgn or not os.path.isfile(pgn):
         raise RuntimeError("Brak lokalnej bazy partii (PGN) - wybierz ją w ustawieniach")
-    maia = human_mod.shared()
+    maia = human_mod.shared(human_mod.FIDE_CONTEXT)  # baza lokalna = partie OTB, ranking FIDE
     if not maia.load():
         raise RuntimeError("Nie udało się załadować modelu ludzkich ruchów")
     eng = engine_mod.shared()
@@ -126,7 +126,7 @@ def run(job) -> dict:
                 continue
             b, hist, played = smp
             mover = b.turn
-            probs = maia.probs(b, p.elo_min, p.elo_max, hist)
+            probs = maia.probs(b, p.elo_min, p.elo_max, hist, human_mod.FIDE_CONTEXT)
             if not probs:
                 continue
             # kandydaci jak w szukaniu (_expand_opponent): ruchy ludzi do opp_coverage

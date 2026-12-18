@@ -279,6 +279,8 @@ class HumanPolicy:
         self.stats = stats
         self.book = book
         self.truncated_below: int | None = None
+        self.ctx = human_mod.context_for(params.use_local_db, params.use_lichess, params.lichess_source,
+                                         params.speeds)
 
     def counts(self, board: chess.Board, skip_local: bool = False, skip_lichess: bool = False):
         """-> (partie per ruch razem, partie lokalnie, partie Lichess, {ruch: (lokalnie, Lichess)})
@@ -317,7 +319,7 @@ class HumanPolicy:
                  skip_local: bool = False, skip_lichess: bool = False):
         """-> (rozkład ruchów, rozkład modelu, partie per ruch, partie lokalnie, partie Lichess,
         partie przeciwnika z tą pozycją)"""
-        maia = self.maia.probs(board, self.p.elo_min, self.p.elo_max, history)
+        maia = self.maia.probs(board, self.p.elo_min, self.p.elo_max, history, self.ctx)
         counts, lt, lit, _ = self.counts(board, skip_local, skip_lichess)
         n = sum(counts.values())
         legal = {m.uci() for m in board.legal_moves}
@@ -434,7 +436,8 @@ class Searcher:
             job.load = self._load_info()  # profil trwającego szukania (zakładka „Obciążenie”)
         # płytkie analizy (głębokość ukrycia) - osobny mały silnik z czyszczoną pamięcią
         self.eng_shallow = eng if not self._own_pool else engine_mod.shallow()
-        self.maia = maia or human_mod.shared()
+        self.maia = maia or human_mod.shared(human_mod.context_for(
+            params.use_local_db, params.use_lichess, params.lichess_source, params.speeds))
         if hasattr(self.maia, "load"):
             self.maia.load()  # Maia-3, która nie działa, przełącza się tu na Maię-2 (nazwa do kalibracji)
         self.stats = stats or explorer_mod.shared()

@@ -95,6 +95,22 @@ Model 79M jest wolniejszy na CPU, ale i tak dużo szybszy od silnika na głębok
 AGPL-3.0. Maia-2 słabo przewiduje pierwsze ~10 ruchów partii – tam program i tak opiera się głównie na
 statystykach partii.
 
+### DSC-23M (opcjonalnie, zalecane do partii klasycznych)
+
+DSC-23M (ChessDS, 2026) jest uczony na partiach klasycznych OTB. Na 2000 pozycjach z bazy lepiej
+od Mai-3 przewidywał zagrany ruch w każdym przedziale rankingu 1400–2700 (szczegóły:
+`docs/DSC-vs-Maia3.md`). Instalacja (kod GPL-3.0, wagi CC BY 4.0, ~90 MB do `models/dsc/` przy
+pierwszym użyciu):
+
+```powershell
+.venv\Scripts\python -m pip install "git+https://github.com/ChessDS/chessds-dsc.git@v1"
+```
+
+Przy ustawieniu „automatycznie” program używa DSC-23M w szukaniach na partiach klasycznych z
+rankingiem FIDE (baza lokalna, Lichess Masters) i w kalibracji na bazie, a Mai-3 79M przy
+statystykach graczy Lichess (na partiach online DSC nie był sprawdzany). Pasek stanu pokazuje wtedy
+oba modele, np. „Maia-3 (79M) / DSC-23M”.
+
 **Aktualizacje:** przy starcie program sprawdza, czy autorzy wydali nową wersję Mai-3 (program albo
 wagi) lub Mai-2, i pokazuje pasek z przyciskiem **Aktualizuj** – nic nie instaluje się bez Twojej
 zgody. Nowe wagi pobierają się od razu; nowa wersja programu Mai-2/Mai-3 instaluje się przy

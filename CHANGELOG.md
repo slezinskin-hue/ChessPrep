@@ -2,6 +2,19 @@
 
 ## [Niewydane]
 
+### Model ruchów: DSC-23M dla partii klasycznych
+- Pomiar DSC-23M vs Maia-3 79M na 2000 pozycjach z TeraBazy (`tests/compare_models.py`,
+  `docs/DSC-vs-Maia3.md`): DSC lepiej przewiduje zagrany ruch w każdym przedziale rankingu
+  1400–2700 (log-loss 1,30 vs 1,44, top-1 56% vs 53%), pozycje z błędami rozpoznaje tak samo
+  (AUC 0,891 vs 0,890) i mniej przeszacowuje błędy (9,5% vs 11,5% przy 6,6% w partiach).
+- `human_model = "auto"` wybiera model wg populacji szukania: DSC-23M dla partii klasycznych
+  z rankingiem FIDE (baza lokalna, Masters, kalibracja na bazie), Maia-3 79M dla graczy Lichess.
+  Status i ustawienia pokazują oba modele.
+- DSC dostaje rodzaj rankingu i tempo z ustawień (`human.context_for`): gracze Lichess – ranking
+  Lichess i wybrane tempa, inaczej FIDE i partie klasyczne (wcześniej zawsze FIDE / klasyczne).
+- Pomiar kalibracji z porównania zapisany dla DSC-23M i Mai-3 79M (1400–2900).
+- Obsługa DSC sprawdzona z prawdziwym pakietem `chessds-dsc` (v1) i wagami.
+
 ### Przegląd 18.12.2026 – dokończenie
 - **Odrzucone momenty pogłębiania:** szukanie zapamiętuje, pod którym dokładnym ruchem przeciwnika
   pogłębiło każdą pozycję; weryfikacja ocenia ponownie momenty z ≥ 15 pogłębionymi pozycjami
